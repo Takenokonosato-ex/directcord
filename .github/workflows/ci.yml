@@ -1,0 +1,34 @@
+name: CI & Windows Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  linux-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests on Windows
+        run: cargo test --workspace
+      - name: Build Windows CLI test binary
+        run: cargo build --release -p directcord-cli-test
+      - name: Upload directcord-test.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: directcord-test-windows-x64
+          path: target/release/directcord-test.exe
