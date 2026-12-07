@@ -32,7 +32,11 @@ enum Commands {
         no_wifi_direct: bool,
     },
     /// 周囲の DirectCord Wi-Fi Direct ルームをスキャン
-    Scan,
+    Scan {
+        /// デバッグ用：すべての検出SSIDを表示
+        #[arg(long)]
+        all: bool,
+    },
     /// 既存のルームへ参加
     Join {
         #[arg(long, default_value = "Guest")]
@@ -63,14 +67,23 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Scan => {
-            println!("周囲の DirectCord ルーム (DIRECT-DC-*) をスキャン中...");
-            let rooms = directcord_wifidirect::scan_rooms()?;
-            if rooms.is_empty() {
-                println!("見つかりませんでした。ホスト側が起動しているか、Wi-FiがONか確認してください。");
+        Commands::Scan { all } => {
+            println!("周囲の Wi-Fi をアクティブスキャン中 (約2.5秒)...");
+            if all {
+                let ssids = directcord_wifidirect::scan_all_ssids()?;
+                println!("検出された全SSID ({}件):", ssids.len());
+                for s in ssids {
+                    println!("  - {s}");
+                }
             } else {
-                for r in rooms {
-                    println!("  - ルーム名: {} (SSID: {})", r.room_name, r.ssid);
+                let rooms = directcord_wifidirect::scan_rooms()?;
+                if rooms.is_empty() {
+                    println!("DirectCordルーム (DIRECT-DC-*) が見つかりませんでした。");
+                    println!("ヒント: `directcord-test.exe scan --all` で周囲のSSID一覧を確認できます。");
+                } else {
+                    for r in rooms {
+                        println!("  - ルーム名: {} (SSID: {})", r.room_name, r.ssid);
+                    }
                 }
             }
         }
@@ -84,6 +97,7 @@ async fn main() -> Result<()> {
             let _wifi_guard = if !no_wifi_direct {
                 let host = WiFiDirectHost::start(&room, pass)?;
                 println!("=== Wi-Fi Direct ルーム起動 ===");
+                println!("  Status    : {}", host.info.status);
                 println!("  SSID      : {}", host.info.ssid);
                 println!("  Passphrase: {}", host.info.passphrase);
                 println!("===============================");
@@ -119,8 +133,8 @@ async fn main() -> Result<()> {
                 })?;
                 println!("Wi-Fi Direct AP ({ssid}) へ接続中...");
                 directcord_wifidirect::connect_room(&ssid, &pass)?;
-                println!("接続コマンドを送信しました。IP割り当てを待機中 (3秒)...");
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                println!("接続コマンドを送信しました。IP割り当てを待機中 (4秒)...");
+                tokio::time::sleep(Duration::from_secs(4)).await;
             }
 
             let config = NodeConfig {

@@ -8,6 +8,7 @@ pub const SSID_PREFIX: &str = "DIRECT-DC-";
 pub struct SessionInfo {
     pub ssid: String,
     pub passphrase: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone)]
@@ -41,10 +42,12 @@ pub struct WiFiDirectHost {
     pub info: SessionInfo,
     #[cfg(target_os = "windows")]
     publisher: windows::Devices::WiFiDirect::WiFiDirectAdvertisementPublisher,
+    #[cfg(target_os = "windows")]
+    _listener: windows::Devices::WiFiDirect::WiFiDirectConnectionListener,
 }
 
 impl WiFiDirectHost {
-    /// Start a Windows Wi-Fi Direct Legacy AP so other PCs can join directly without a router.
+    /// Start a Windows Wi-Fi Direct Legacy AP (Autonomous Group Owner) so other PCs can join directly.
     pub fn start(room_name: &str, passphrase: Option<String>) -> Result<Self> {
         let ssid = format_ssid(room_name);
         let pass = passphrase.unwrap_or_else(generate_passphrase);
@@ -52,17 +55,25 @@ impl WiFiDirectHost {
         #[cfg(target_os = "windows")]
         {
             use anyhow::Context;
+            use std::time::Duration;
             use windows::core::HSTRING;
             use windows::Devices::WiFiDirect::{
                 WiFiDirectAdvertisementListenStateDiscoverability,
-                WiFiDirectAdvertisementPublisher,
+                WiFiDirectAdvertisementPublisher, WiFiDirectAdvertisementPublisherStatus,
+                WiFiDirectConnectionListener,
             };
+
+            let listener = WiFiDirectConnectionListener::new()
+                .context("failed to create WiFiDirectConnectionListener")?;
 
             let publisher = WiFiDirectAdvertisementPublisher::new()
                 .context("failed to create WiFiDirectAdvertisementPublisher")?;
             let advertisement = publisher.Advertisement()?;
+
+            // Autonomous Group Owner MUST be enabled so Windows creates a Soft AP and broadcasts 802.11 beacons.
+            advertisement.SetIsAutonomousGroupOwnerEnabled(true)?;
             advertisement.SetListenStateDiscoverability(
-                WiFiDirectAdvertisementListenStateDiscoverability::Normal,
+                WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
             )?;
 
             let legacy = advertisement.LegacySettings()?;
@@ -75,13 +86,36 @@ impl WiFiDirectHost {
                 .Start()
                 .context("failed to start Wi-Fi Direct Legacy AP (is Wi-Fi enabled?)")?;
 
-            tracing::info!(%ssid, "Windows Wi-Fi Direct Legacy AP started");
+            // Wait briefly for Windows to transition publisher state from Created -> Started (or Aborted)
+            let mut status_str = "Unknown".to_string();
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(200));
+                if let Ok(st) = publisher.Status() {
+                    status_str = format!("{st:?}");
+                    if st == WiFiDirectAdvertisementPublisherStatus::Started
+                        || st == WiFiDirectAdvertisementPublisherStatus::Aborted
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if status_str.contains("Aborted") {
+                anyhow::bail!(
+                    "Wi-Fi Direct Legacy AP aborted by Windows (status: {status_str}). \
+                     Ensure Wi-Fi is turned ON and not restricted by Mobile Hotspot or adapter settings."
+                );
+            }
+
+            tracing::info!(%ssid, %status_str, "Windows Wi-Fi Direct Legacy AP active");
             Ok(Self {
                 info: SessionInfo {
                     ssid,
                     passphrase: pass,
+                    status: status_str,
                 },
                 publisher,
+                _listener: listener,
             })
         }
 
@@ -108,12 +142,48 @@ impl Drop for WiFiDirectHost {
     }
 }
 
+/// Trigger an active hardware Wi-Fi scan on Windows so `netsh` doesn't return stale cached networks.
+#[cfg(target_os = "windows")]
+fn trigger_active_wlan_scan() {
+    use std::ffi::c_void;
+    use std::time::Duration;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::WiFi::{
+        WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanScan,
+        WLAN_INTERFACE_INFO_LIST,
+    };
+
+    unsafe {
+        let mut negotiated_version: u32 = 0;
+        let mut handle = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut negotiated_version, &mut handle) != 0 {
+            return;
+        }
+
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
+            let count = (*list_ptr).dwNumberOfItems as usize;
+            let infos = std::slice::from_raw_parts((*list_ptr).InterfaceInfo.as_ptr(), count);
+            for info in infos {
+                let _ = WlanScan(handle, &info.InterfaceGuid, None, None, None);
+            }
+            WlanFreeMemory(list_ptr as *const c_void);
+            // Allow hardware scan to populate Windows WLAN cache
+            std::thread::sleep(Duration::from_millis(2500));
+        }
+
+        let _ = WlanCloseHandle(handle, None);
+    }
+}
+
 /// Scan nearby Wi-Fi networks and filter for DirectCord Wi-Fi Direct rooms (`DIRECT-DC-*`).
 pub fn scan_rooms() -> Result<Vec<DiscoveredRoom>> {
     #[cfg(target_os = "windows")]
     {
         use anyhow::Context;
         use std::process::Command;
+
+        trigger_active_wlan_scan();
 
         let output = Command::new("netsh")
             .args(["wlan", "show", "networks"])
@@ -122,6 +192,30 @@ pub fn scan_rooms() -> Result<Vec<DiscoveredRoom>> {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(parse_netsh_ssids(&stdout))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Return all visible Wi-Fi SSIDs (for troubleshooting when a DirectCord room isn't showing up).
+pub fn scan_all_ssids() -> Result<Vec<String>> {
+    #[cfg(target_os = "windows")]
+    {
+        use anyhow::Context;
+        use std::process::Command;
+
+        trigger_active_wlan_scan();
+
+        let output = Command::new("netsh")
+            .args(["wlan", "show", "networks"])
+            .output()
+            .context("failed to execute `netsh wlan show networks`")?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_all_netsh_ssids(&stdout))
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -216,23 +310,31 @@ pub fn connect_room(ssid: &str, passphrase: &str) -> Result<()> {
 /// Parse `netsh wlan show networks` output (English and Japanese Windows compatible).
 pub fn parse_netsh_ssids(stdout: &str) -> Vec<DiscoveredRoom> {
     let mut rooms = Vec::new();
+    for ssid in parse_all_netsh_ssids(stdout) {
+        if let Some(room_name) = ssid.strip_prefix(SSID_PREFIX) {
+            rooms.push(DiscoveredRoom {
+                ssid: ssid.clone(),
+                room_name: room_name.to_string(),
+            });
+        }
+    }
+    rooms
+}
+
+pub fn parse_all_netsh_ssids(stdout: &str) -> Vec<String> {
+    let mut ssids = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("SSID ") {
             if let Some((_, value)) = trimmed.split_once(':') {
                 let ssid = value.trim();
-                if let Some(room_name) = ssid.strip_prefix(SSID_PREFIX) {
-                    if !rooms.iter().any(|r: &DiscoveredRoom| r.ssid == ssid) {
-                        rooms.push(DiscoveredRoom {
-                            ssid: ssid.to_string(),
-                            room_name: room_name.to_string(),
-                        });
-                    }
+                if !ssid.is_empty() && !ssids.iter().any(|s| s == ssid) {
+                    ssids.push(ssid.to_string());
                 }
             }
         }
     }
-    rooms
+    ssids
 }
 
 #[cfg(target_os = "windows")]
