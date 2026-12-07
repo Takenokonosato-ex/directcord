@@ -1,12 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  Check,
+  ArrowDown,
+  Copy,
   Hash,
   HeadphoneOff,
   Headphones,
   Link as LinkIcon,
+  Loader2,
   MessageSquare,
   Mic,
   MicOff,
@@ -16,7 +18,6 @@ import {
   Plus,
   Radio,
   RefreshCw,
-  Reply,
   Search,
   Send,
   Settings,
@@ -39,99 +40,53 @@ import {
   type PeerDto,
   type ReactionsMap,
   type RoomDto,
-  type ScopeDto,
+  type ToastItem,
+  type ToastKind,
   type UserSettings,
   type WifiStatusDto,
 } from "./types";
 import { playNotificationChime, VoiceEngine } from "./utils/audio";
-import { MarkdownText } from "./components/MarkdownText";
-import { AttachmentView } from "./components/AttachmentView";
+import {
+  avatarColor,
+  dayKey,
+  dayLabel,
+  dmVoiceChannelId,
+  fileToBase64,
+  formatLogTime,
+  initial,
+  messagePreview,
+  messageViewKey,
+  scopeViewKey,
+  viewKey,
+  viewToScope,
+} from "./utils/format";
 import { SettingsModal } from "./components/SettingsModal";
+import { MessageItem } from "./components/MessageItem";
+import { Modal } from "./components/Modal";
+import { ToastStack } from "./components/ToastStack";
+import { GroupModal } from "./components/GroupModal";
 
-const AVATAR_COLORS = [
-  "#5865f2",
-  "#23a55a",
-  "#f0b232",
-  "#eb459e",
-  "#00a8fc",
-  "#f23f43",
-  "#9b59b6",
-  "#1abc9c",
-];
-
-const QUICK_EMOJIS = ["👍", "❤️", "😂", "🔥", "👀"];
 const SETTINGS_KEY = "directcord_settings_v1";
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_MESSAGE_CHARS = 8000;
+const TYPING_SEND_INTERVAL_MS = 2500;
+const TYPING_IDLE_MS = 3000;
+const TYPING_DISPLAY_MS = 4000;
+const NEAR_BOTTOM_PX = 140;
 
 function loadSettings(): UserSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (raw) {
-      return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
-    }
+    if (raw) return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
   } catch {
-    // ignore
+    // ignore corrupted settings
   }
   return DEFAULT_SETTINGS;
 }
 
-function avatarColor(id: string, custom?: string | null): string {
-  if (custom) return custom;
-  let hash = 0;
-  for (let i = 0; i < id.length; i++) {
-    hash = (hash * 31 + id.charCodeAt(i)) | 0;
-  }
-  return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
-}
-
-function formatTime(ts: number): string {
-  const d = new Date(ts);
-  return d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
-}
-
-function formatLogTime(ts: number): string {
-  const d = new Date(ts);
-  return d.toLocaleTimeString("ja-JP", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
-function viewKey(view: ActiveView): string {
-  if (view.kind === "broadcast") return "broadcast";
-  if (view.kind === "group") return `group:${view.group_id}`;
-  return `direct:${view.peer_id}`;
-}
-
-function viewToScope(view: ActiveView): ScopeDto {
-  if (view.kind === "broadcast") return { kind: "broadcast" };
-  if (view.kind === "group") return { kind: "group", group_id: view.group_id };
-  return { kind: "direct", peer_id: view.peer_id };
-}
-
-function messageViewKey(msg: MessageDto, selfPeerId: string): string {
-  if (msg.scope.kind === "broadcast") return "broadcast";
-  if (msg.scope.kind === "group") return `group:${msg.scope.group_id}`;
-  const other = msg.sender_id === selfPeerId ? msg.scope.peer_id : msg.sender_id;
-  return `direct:${other}`;
-}
-
-function dmVoiceChannelId(a: string, b: string): string {
-  const sorted = [a, b].sort();
-  return `dm-call:${sorted[0].slice(0, 8)}-${sorted[1].slice(0, 8)}`;
-}
-
-async function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || "");
-      const idx = result.indexOf(",");
-      resolve(idx >= 0 ? result.slice(idx + 1) : result);
-    };
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
+interface TypingEntry {
+  name: string;
+  viewKey: string;
 }
 
 export default function App() {
@@ -151,18 +106,25 @@ export default function App() {
   const [logs, setLogs] = useState<LogEntryDto[]>([]);
   const [nearbyRooms, setNearbyRooms] = useState<RoomDto[]>([]);
   const [scanningRooms, setScanningRooms] = useState(false);
+  const [loaded, setLoaded] = useState(false);
 
   const [settings, setSettings] = useState<UserSettings>(loadSettings);
   const [activeView, setActiveView] = useState<ActiveView>({ kind: "broadcast" });
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
-  const [typingUsers, setTypingUsers] = useState<Record<string, string>>({});
+  const [typingUsers, setTypingUsers] = useState<Record<string, TypingEntry>>({});
   const [searchQuery, setSearchQuery] = useState("");
 
   const [draft, setDraft] = useState("");
   const [replyTo, setReplyTo] = useState<MessageDto | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [flashId, setFlashId] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
-  const [uploadingFile, setUploadingFile] = useState(false);
+  const [uploading, setUploading] = useState<{ name: string; index: number; total: number } | null>(
+    null
+  );
   const [lightboxImage, setLightboxImage] = useState<{ url: string; name: string } | null>(null);
+  const [newBelow, setNewBelow] = useState(0);
+  const [atBottom, setAtBottom] = useState(true);
 
   // Voice state
   const [voiceChannel, setVoiceChannel] = useState<string | null>(null);
@@ -172,26 +134,57 @@ export default function App() {
   const [micMuted, setMicMuted] = useState(false);
   const [speakerDeafened, setSpeakerDeafened] = useState(false);
   const [selfSpeaking, setSelfSpeaking] = useState(false);
+  const [speakingPeers, setSpeakingPeers] = useState<string[]>([]);
+  const [joiningVoice, setJoiningVoice] = useState(false);
 
-  // Modals & Drawers
-  const [showGroupModal, setShowGroupModal] = useState(false);
-  const [newGroupName, setNewGroupName] = useState("");
-  const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
+  // Modals & drawers
+  const [groupModal, setGroupModal] = useState<{ open: boolean; group: GroupDto | null }>({
+    open: false,
+    group: null,
+  });
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showManualModal, setShowManualModal] = useState(false);
   const [manualAddr, setManualAddr] = useState("192.168.137.1:45679");
+  const [connectingManual, setConnectingManual] = useState(false);
   const [showDiagPanel, setShowDiagPanel] = useState(false);
-  const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const activeViewRef = useRef<ActiveView>(activeView);
   const selfPeerIdRef = useRef<string>(selfPeerId);
   const settingsRef = useRef<UserSettings>(settings);
+  const reactionsRef = useRef<ReactionsMap>(reactions);
+  const peersRef = useRef<PeerDto[]>(peers);
+  const loadedRef = useRef(false);
   const voiceEngineRef = useRef<VoiceEngine | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const feedRef = useRef<HTMLDivElement | null>(null);
   const logBottomRef = useRef<HTMLDivElement | null>(null);
-  const typingTimerRef = useRef<number | null>(null);
+  const atBottomRef = useRef(true);
+  const newIdsRef = useRef<Set<string>>(new Set());
+  const typingTimersRef = useRef<Map<string, number>>(new Map());
+  const typingIdleTimerRef = useRef<number | null>(null);
+  const lastTypingSentRef = useRef<{ key: string; at: number } | null>(null);
+  const toastIdRef = useRef(0);
+  const dragDepthRef = useRef(0);
+  const lastAudioAtRef = useRef<Map<string, number>>(new Map());
 
+  // ---------- Toasts ----------
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (text: string, kind: ToastKind = "info", action?: ToastItem["action"]) => {
+      const id = ++toastIdRef.current;
+      setToasts((prev) => [...prev.slice(-3), { id, kind, text, action }]);
+      window.setTimeout(() => dismissToast(id), kind === "error" ? 6500 : action ? 6000 : 3500);
+    },
+    [dismissToast]
+  );
+
+  // ---------- Ref sync ----------
   useEffect(() => {
     activeViewRef.current = activeView;
     const key = viewKey(activeView);
@@ -202,6 +195,8 @@ export default function App() {
       return next;
     });
     setReplyTo(null);
+    setEditingId(null);
+    setNewBelow(0);
   }, [activeView]);
 
   useEffect(() => {
@@ -209,26 +204,38 @@ export default function App() {
   }, [selfPeerId]);
 
   useEffect(() => {
+    reactionsRef.current = reactions;
+  }, [reactions]);
+
+  useEffect(() => {
+    peersRef.current = peers;
+  }, [peers]);
+
+  useEffect(() => {
     settingsRef.current = settings;
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
     } catch {
-      // ignore
+      // ignore quota errors
     }
     voiceEngineRef.current?.setVolume(settings.outputVolume);
   }, [settings]);
 
-  const showToast = (text: string) => {
-    setStatusToast(text);
-    window.setTimeout(() => setStatusToast(null), 3500);
+  const markNew = (id: string) => {
+    newIdsRef.current.add(id);
+    window.setTimeout(() => newIdsRef.current.delete(id), 1200);
   };
 
+  // ---------- Backend wiring ----------
   useEffect(() => {
     let unlisten: (() => void) | null = null;
+    let disposed = false;
+    const typingTimers = typingTimersRef.current;
 
     invoke<InitialStateDto>("get_initial_state")
       .then((state) => {
         setSelfPeerId(state.self_peer_id);
+        selfPeerIdRef.current = state.self_peer_id;
         setSelfShortId(state.self_short_id);
         setDisplayName(state.display_name);
         setListenAddr(state.listen_addr);
@@ -239,8 +246,10 @@ export default function App() {
         setReactions(state.reactions || {});
         setLogs(state.logs);
       })
-      .catch((err) => {
-        showToast(`初期化エラー: ${String(err)}`);
+      .catch((err) => pushToast(`初期化エラー: ${String(err)}`, "error"))
+      .finally(() => {
+        loadedRef.current = true;
+        setLoaded(true);
       });
 
     listen<AppEventDto>("directcord://event", (event) => {
@@ -249,40 +258,66 @@ export default function App() {
         case "wifi_status":
           setWifiStatus(payload.status);
           break;
-        case "peer_connected":
-          setPeers((prev) => {
-            const exists = prev.some((p) => p.peer_id === payload.peer.peer_id);
-            if (exists) {
-              return prev.map((p) =>
-                p.peer_id === payload.peer.peer_id ? payload.peer : p
-              );
-            }
-            return [...prev, payload.peer];
-          });
+        case "peer_connected": {
+          const known = peersRef.current.some((p) => p.peer_id === payload.peer.peer_id);
+          setPeers((prev) =>
+            prev.some((p) => p.peer_id === payload.peer.peer_id)
+              ? prev.map((p) => (p.peer_id === payload.peer.peer_id ? payload.peer : p))
+              : [...prev, payload.peer]
+          );
+          if (!known && loadedRef.current) {
+            pushToast(`${payload.peer.display_name} が接続しました`, "success");
+          }
           break;
-        case "peer_disconnected":
+        }
+        case "peer_disconnected": {
+          const leaving = peersRef.current.find((p) => p.peer_id === payload.peer_id);
           setPeers((prev) => prev.filter((p) => p.peer_id !== payload.peer_id));
           setVoicePeers((prev) => {
+            if (!prev[payload.peer_id]) return prev;
             const next = { ...prev };
             delete next[payload.peer_id];
             return next;
           });
-          break;
-        case "group_created":
-          setGroups((prev) => {
-            if (prev.some((g) => g.id === payload.group.id)) return prev;
-            return [...prev, payload.group];
+          setTypingUsers((prev) => {
+            if (!prev[payload.peer_id]) return prev;
+            const next = { ...prev };
+            delete next[payload.peer_id];
+            return next;
           });
+          if (leaving) pushToast(`${leaving.display_name} が切断しました`, "info");
           break;
+        }
+        case "group_created":
+          setGroups((prev) =>
+            prev.some((g) => g.id === payload.group.id)
+              ? prev.map((g) => (g.id === payload.group.id ? payload.group : g))
+              : [...prev, payload.group]
+          );
+          break;
+        case "group_removed": {
+          setGroups((prev) => prev.filter((g) => g.id !== payload.group_id));
+          const cur = activeViewRef.current;
+          if (cur.kind === "group" && cur.group_id === payload.group_id) {
+            setActiveView({ kind: "broadcast" });
+          }
+          break;
+        }
         case "message": {
           const msg = payload.message;
-          setMessages((prev) => {
-            if (prev.some((m) => m.id === msg.id)) return prev;
-            return [...prev, msg];
-          });
-          const key = messageViewKey(msg, selfPeerIdRef.current);
+          markNew(msg.id);
+          setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+          const self = selfPeerIdRef.current;
+          const key = messageViewKey(msg, self);
           const curKey = viewKey(activeViewRef.current);
-          if (msg.sender_id !== selfPeerIdRef.current) {
+          if (msg.sender_id !== self) {
+            // The sender has obviously stopped typing.
+            setTypingUsers((prev) => {
+              if (!prev[msg.sender_id]) return prev;
+              const next = { ...prev };
+              delete next[msg.sender_id];
+              return next;
+            });
             if (key !== curKey) {
               setUnreadCounts((prev) => ({ ...prev, [key]: (prev[key] || 0) + 1 }));
             }
@@ -292,47 +327,57 @@ export default function App() {
           }
           break;
         }
+        case "message_edited":
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === payload.message_id
+                ? { ...m, content: payload.content, edited_at_ms: payload.edited_at_ms }
+                : m
+            )
+          );
+          break;
+        case "message_deleted":
+          setMessages((prev) => prev.filter((m) => m.id !== payload.message_id));
+          setReactions((prev) => {
+            if (!prev[payload.message_id]) return prev;
+            const next = { ...prev };
+            delete next[payload.message_id];
+            return next;
+          });
+          break;
         case "typing": {
+          const pid = payload.peer_id;
+          const existing = typingTimers.get(pid);
+          if (existing) window.clearTimeout(existing);
           if (payload.is_typing) {
-            setTypingUsers((prev) => ({
-              ...prev,
-              [payload.peer_id]: payload.display_name,
-            }));
-            window.setTimeout(() => {
-              setTypingUsers((prev) => {
-                const next = { ...prev };
-                delete next[payload.peer_id];
-                return next;
-              });
-            }, 3000);
+            const vk = scopeViewKey(payload.scope, pid, selfPeerIdRef.current);
+            setTypingUsers((prev) => ({ ...prev, [pid]: { name: payload.display_name, viewKey: vk } }));
+            typingTimers.set(
+              pid,
+              window.setTimeout(() => {
+                typingTimers.delete(pid);
+                setTypingUsers((prev) => {
+                  const next = { ...prev };
+                  delete next[pid];
+                  return next;
+                });
+              }, TYPING_DISPLAY_MS)
+            );
           } else {
+            typingTimers.delete(pid);
             setTypingUsers((prev) => {
+              if (!prev[pid]) return prev;
               const next = { ...prev };
-              delete next[payload.peer_id];
+              delete next[pid];
               return next;
             });
           }
           break;
         }
-        case "reaction": {
-          setReactions((prev) => {
-            const msgMap = { ...(prev[payload.message_id] || {}) };
-            const list = new Set(msgMap[payload.emoji] || []);
-            if (payload.added) {
-              list.add(payload.peer_id);
-            } else {
-              list.delete(payload.peer_id);
-            }
-            if (list.size === 0) {
-              delete msgMap[payload.emoji];
-            } else {
-              msgMap[payload.emoji] = Array.from(list);
-            }
-            return { ...prev, [payload.message_id]: msgMap };
-          });
+        case "reaction":
+          setReactions((prev) => applyReaction(prev, payload.message_id, payload.emoji, payload.peer_id, payload.added));
           break;
-        }
-        case "voice_state": {
+        case "voice_state":
           setVoicePeers((prev) => {
             const next = { ...prev };
             if (payload.channel_id) {
@@ -346,58 +391,90 @@ export default function App() {
             return next;
           });
           break;
-        }
-        case "voice_audio": {
+        case "voice_audio":
+          lastAudioAtRef.current.set(payload.peer_id, performance.now());
           voiceEngineRef.current?.playIncoming(
             payload.peer_id,
             payload.sample_rate,
             payload.pcm_base64
           );
           break;
-        }
         case "log":
           setLogs((prev) => [...prev.slice(-199), payload.entry]);
           break;
       }
     }).then((fn) => {
-      unlisten = fn;
+      // StrictMode mounts effects twice in dev: never leak a duplicate listener.
+      if (disposed) fn();
+      else unlisten = fn;
     });
 
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
+      typingTimers.forEach((t) => window.clearTimeout(t));
+      typingTimers.clear();
       voiceEngineRef.current?.stop();
     };
-  }, []);
+  }, [pushToast]);
 
+  // Derive "who is speaking" from incoming audio at a low, fixed rate.
+  useEffect(() => {
+    if (!voiceChannel) {
+      setSpeakingPeers([]);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      const active: string[] = [];
+      lastAudioAtRef.current.forEach((at, pid) => {
+        if (now - at < 350) active.push(pid);
+      });
+      active.sort();
+      setSpeakingPeers((prev) =>
+        prev.length === active.length && prev.every((p, i) => p === active[i]) ? prev : active
+      );
+    }, 200);
+    return () => window.clearInterval(timer);
+  }, [voiceChannel]);
+
+  // ---------- Derived data ----------
   const messageById = useMemo(() => {
     const map = new Map<string, MessageDto>();
     for (const m of messages) map.set(m.id, m);
     return map;
   }, [messages]);
 
+  const peerNames = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const m of messages) map[m.sender_id] = m.sender_name;
+    for (const p of peers) map[p.peer_id] = p.display_name;
+    return map;
+  }, [messages, peers]);
+
+  const curKey = viewKey(activeView);
+
+  const viewMessages = useMemo(
+    () => messages.filter((m) => messageViewKey(m, selfPeerId) === curKey),
+    [messages, selfPeerId, curKey]
+  );
+
+  const searchTerm = searchQuery.trim().toLowerCase();
   const visibleMessages = useMemo(() => {
-    const curKey = viewKey(activeView);
-    const q = searchQuery.trim().toLowerCase();
-    return messages.filter((m) => {
-      if (messageViewKey(m, selfPeerId) !== curKey) return false;
-      if (!q) return true;
-      return (
-        m.content.toLowerCase().includes(q) ||
-        m.sender_name.toLowerCase().includes(q) ||
-        (m.attachment?.file_name.toLowerCase().includes(q) ?? false)
-      );
-    });
-  }, [messages, activeView, selfPeerId, searchQuery]);
+    if (!searchTerm) return viewMessages;
+    return viewMessages.filter(
+      (m) =>
+        m.content.toLowerCase().includes(searchTerm) ||
+        m.sender_name.toLowerCase().includes(searchTerm) ||
+        (m.attachment?.file_name.toLowerCase().includes(searchTerm) ?? false)
+    );
+  }, [viewMessages, searchTerm]);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [visibleMessages.length, activeView]);
+  const activePeerOnline =
+    activeView.kind !== "direct" || peers.some((p) => p.peer_id === activeView.peer_id);
 
-  useEffect(() => {
-    if (showDiagPanel) {
-      logBottomRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [logs.length, showDiagPanel]);
+  const activeGroup =
+    activeView.kind === "group" ? groups.find((g) => g.id === activeView.group_id) ?? null : null;
 
   const activeHeader = useMemo(() => {
     if (activeView.kind === "broadcast") {
@@ -408,27 +485,189 @@ export default function App() {
       };
     }
     if (activeView.kind === "group") {
-      const g = groups.find((x) => x.id === activeView.group_id);
       return {
-        title: g ? g.name : activeView.group_id,
-        subtitle: g ? `グループチャット ・ メンバー ${g.members.length}人` : "グループ",
+        title: activeGroup ? activeGroup.name : activeView.group_id,
+        subtitle: activeGroup ? `グループチャット ・ メンバー ${activeGroup.members.length}人` : "グループ",
         icon: <Hash className="w-5 h-5 text-dc-muted" />,
       };
     }
     const p = peers.find((x) => x.peer_id === activeView.peer_id);
     return {
-      title: p ? p.display_name : activeView.peer_id.slice(0, 8),
-      subtitle: p ? `1対1 ダイレクトメッセージ ・ ${p.addr}` : "オフラインの相手",
+      title: p ? p.display_name : peerNames[activeView.peer_id] ?? activeView.peer_id.slice(0, 8),
+      subtitle: p ? `1対1 ダイレクトメッセージ ・ ${p.addr}` : "オフライン",
       icon: <MessageSquare className="w-5 h-5 text-dc-blurple" />,
     };
-  }, [activeView, groups, peers]);
+  }, [activeView, activeGroup, peers, peerNames]);
 
+  const dmPeers = useMemo(() => {
+    const map = new Map<string, { peer_id: string; name: string; online: boolean; lastAt: number }>();
+    for (const p of peers) {
+      map.set(p.peer_id, { peer_id: p.peer_id, name: p.display_name, online: true, lastAt: 0 });
+    }
+    for (const m of messages) {
+      if (m.scope.kind !== "direct") continue;
+      const other = m.sender_id === selfPeerId ? m.scope.peer_id : m.sender_id;
+      const entry = map.get(other);
+      if (entry) {
+        entry.lastAt = Math.max(entry.lastAt, m.timestamp_ms);
+      } else {
+        map.set(other, {
+          peer_id: other,
+          name: peerNames[other] ?? other.slice(0, 8),
+          online: false,
+          lastAt: m.timestamp_ms,
+        });
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => Number(b.online) - Number(a.online) || b.lastAt - a.lastAt
+    );
+  }, [peers, messages, selfPeerId, peerNames]);
+
+  const generalVoiceMembers = useMemo(() => {
+    const list: { id: string; name: string; isSelf: boolean }[] = [];
+    if (voiceChannel === "voice-general") {
+      list.push({ id: selfPeerId, name: displayName, isSelf: true });
+    }
+    for (const [pid, info] of Object.entries(voicePeers)) {
+      if (info.channel_id === "voice-general") {
+        list.push({ id: pid, name: info.display_name, isSelf: false });
+      }
+    }
+    return list;
+  }, [voiceChannel, voicePeers, selfPeerId, displayName]);
+
+  const typingHere = Object.values(typingUsers)
+    .filter((t) => t.viewKey === curKey)
+    .map((t) => t.name);
+
+  const totalUnread = Object.values(unreadCounts).reduce((a, b) => a + b, 0);
+  useEffect(() => {
+    document.title = totalUnread > 0 ? `(${totalUnread}) DirectCord` : "DirectCord";
+  }, [totalUnread]);
+
+  const textSizeClass =
+    settings.fontSize === "sm" ? "text-[13px]" : settings.fontSize === "lg" ? "text-[17px]" : "text-[15px]";
+
+  // ---------- Scrolling ----------
+  const scrollToBottom = useCallback((smooth: boolean) => {
+    const el = feedRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    setNewBelow(0);
+  }, []);
+
+  const handleFeedScroll = () => {
+    const el = feedRef.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
+    atBottomRef.current = near;
+    setAtBottom(near);
+    if (near) setNewBelow(0);
+  };
+
+  // Jump to the bottom when switching channels or after the first load.
+  useLayoutEffect(() => {
+    atBottomRef.current = true;
+    setAtBottom(true);
+    scrollToBottom(false);
+  }, [curKey, loaded, scrollToBottom]);
+
+  // New messages: follow along only if already at the bottom (or it is our own message).
+  const lastVisibleId = visibleMessages[visibleMessages.length - 1]?.id;
+  const prevLastIdRef = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    const prevId = prevLastIdRef.current;
+    prevLastIdRef.current = lastVisibleId;
+    if (!lastVisibleId || prevId === lastVisibleId || prevId === undefined) return;
+    const last = visibleMessages[visibleMessages.length - 1];
+    if (atBottomRef.current || last.sender_id === selfPeerId) {
+      scrollToBottom(!settingsRef.current.reduceMotion);
+    } else if (newIdsRef.current.has(last.id)) {
+      setNewBelow((n) => n + 1);
+    }
+  }, [lastVisibleId, visibleMessages, selfPeerId, scrollToBottom]);
+
+  useEffect(() => {
+    if (showDiagPanel) logBottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [logs.length, showDiagPanel]);
+
+  // Auto-grow composer.
+  useLayoutEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+  }, [draft]);
+
+  const jumpToMessage = useCallback(
+    (id: string) => {
+      const go = () => {
+        const el = document.getElementById(`msg-${id}`);
+        if (!el) {
+          pushToast("元のメッセージが見つかりません", "info");
+          return;
+        }
+        el.scrollIntoView({ behavior: settingsRef.current.reduceMotion ? "auto" : "smooth", block: "center" });
+        setFlashId(id);
+        window.setTimeout(() => setFlashId((cur) => (cur === id ? null : cur)), 1700);
+      };
+      if (searchQuery) {
+        setSearchQuery("");
+        window.setTimeout(go, 60);
+      } else {
+        go();
+      }
+    },
+    [searchQuery, pushToast]
+  );
+
+  // ---------- Typing ----------
+  const stopTyping = useCallback(() => {
+    if (typingIdleTimerRef.current) {
+      window.clearTimeout(typingIdleTimerRef.current);
+      typingIdleTimerRef.current = null;
+    }
+    const last = lastTypingSentRef.current;
+    if (last) {
+      lastTypingSentRef.current = null;
+      invoke("send_typing", { scope: viewToScope(activeViewRef.current), isTyping: false }).catch(
+        () => {}
+      );
+    }
+  }, []);
+
+  const handleDraftChange = (value: string) => {
+    setDraft(value);
+    if (!value.trim()) {
+      stopTyping();
+      return;
+    }
+    const now = Date.now();
+    const last = lastTypingSentRef.current;
+    if (!last || last.key !== curKey || now - last.at > TYPING_SEND_INTERVAL_MS) {
+      lastTypingSentRef.current = { key: curKey, at: now };
+      invoke("send_typing", { scope: viewToScope(activeView), isTyping: true }).catch(() => {});
+    }
+    if (typingIdleTimerRef.current) window.clearTimeout(typingIdleTimerRef.current);
+    typingIdleTimerRef.current = window.setTimeout(stopTyping, TYPING_IDLE_MS);
+  };
+
+  // Stop the typing indicator when leaving a channel.
+  useEffect(() => stopTyping, [curKey, stopTyping]);
+
+  // ---------- Actions ----------
   const handleSend = async () => {
     const text = draft.trim();
     if (!text) return;
-    setDraft("");
+    if (text.length > MAX_MESSAGE_CHARS) {
+      pushToast(`メッセージが長すぎます（最大 ${MAX_MESSAGE_CHARS} 文字）`, "error");
+      return;
+    }
     const currentReply = replyTo;
+    setDraft("");
     setReplyTo(null);
+    stopTyping();
 
     try {
       const sent = await invoke<MessageDto>("send_chat_message", {
@@ -436,81 +675,152 @@ export default function App() {
         content: text,
         replyTo: currentReply ? currentReply.id : null,
       });
+      markNew(sent.id);
       setMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, sent]));
     } catch (err) {
-      showToast(`送信エラー: ${String(err)}`);
+      // Keep what the user typed so nothing is lost.
+      setDraft((cur) => (cur ? cur : text));
+      setReplyTo((cur) => cur ?? currentReply);
+      pushToast(`送信エラー: ${String(err)}`, "error");
     }
   };
 
   const handleUploadFiles = async (files: FileList | File[]) => {
     const list = Array.from(files);
-    if (list.length === 0) return;
+    if (list.length === 0 || uploading) return;
+    const scope = viewToScope(activeView);
+    let caption = draft.trim();
+    let reply = replyTo;
 
-    setUploadingFile(true);
-    try {
-      for (const file of list) {
-        if (file.size > 50 * 1024 * 1024) {
-          showToast(`${file.name} は50MBを超えているため送信できません`);
-          continue;
-        }
+    for (let i = 0; i < list.length; i++) {
+      const file = list[i];
+      if (file.size > MAX_FILE_BYTES) {
+        pushToast(`${file.name} は50MBを超えているため送信できません`, "error");
+        continue;
+      }
+      setUploading({ name: file.name, index: i + 1, total: list.length });
+      try {
         const dataBase64 = await fileToBase64(file);
         const sent = await invoke<MessageDto>("send_file_base64", {
-          scope: viewToScope(activeView),
-          fileName: file.name,
+          scope,
+          fileName: file.name || "clipboard.png",
           mimeType: file.type || "application/octet-stream",
-          caption: draft.trim(),
+          caption,
           dataBase64,
-          replyTo: replyTo ? replyTo.id : null,
+          replyTo: reply ? reply.id : null,
         });
+        // Caption and reply only apply to the first file.
+        caption = "";
+        reply = null;
         setDraft("");
         setReplyTo(null);
+        markNew(sent.id);
         setMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, sent]));
+      } catch (err) {
+        pushToast(`${file.name} の送信に失敗しました: ${String(err)}`, "error");
       }
-    } catch (err) {
-      showToast(`ファイル送信エラー: ${String(err)}`);
-    } finally {
-      setUploadingFile(false);
     }
+    setUploading(null);
   };
 
-  const handleToggleReaction = async (msg: MessageDto, emoji: string) => {
-    const current = reactions[msg.id]?.[emoji] || [];
-    const already = current.includes(selfPeerId);
-    const added = !already;
+  const handleToggleReaction = useCallback(
+    async (msg: MessageDto, emoji: string) => {
+      const self = selfPeerIdRef.current;
+      const already = (reactionsRef.current[msg.id]?.[emoji] || []).includes(self);
+      const added = !already;
+      setReactions((prev) => applyReaction(prev, msg.id, emoji, self, added));
+      try {
+        await invoke("send_reaction", { scope: viewToScope(activeViewRef.current), messageId: msg.id, emoji, added });
+      } catch {
+        // peers may be offline; the local reaction is still stored
+      }
+    },
+    []
+  );
 
-    // Optimistic update
-    setReactions((prev) => {
-      const msgMap = { ...(prev[msg.id] || {}) };
-      const set = new Set(msgMap[emoji] || []);
-      if (added) set.add(selfPeerId);
-      else set.delete(selfPeerId);
-      if (set.size === 0) delete msgMap[emoji];
-      else msgMap[emoji] = Array.from(set);
-      return { ...prev, [msg.id]: msgMap };
-    });
+  const handleReply = useCallback((msg: MessageDto) => {
+    setReplyTo(msg);
+    setEditingId(null);
+    composerRef.current?.focus();
+  }, []);
 
-    try {
-      await invoke("send_reaction", {
-        scope: viewToScope(activeView),
-        messageId: msg.id,
-        emoji,
-        added,
-      });
-    } catch {
-      // ignore if offline
-    }
-  };
+  const handleStartEdit = useCallback((msg: MessageDto) => setEditingId(msg.id), []);
+  const handleCancelEdit = useCallback(() => {
+    setEditingId(null);
+    composerRef.current?.focus();
+  }, []);
+
+  const handleSaveEdit = useCallback(
+    async (msg: MessageDto, content: string) => {
+      const trimmed = content.trim();
+      setEditingId(null);
+      composerRef.current?.focus();
+      if (!trimmed || trimmed === msg.content) return;
+      try {
+        const editedAt = await invoke<number>("edit_message", {
+          scope: msg.scope,
+          messageId: msg.id,
+          content: trimmed,
+        });
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msg.id ? { ...m, content: trimmed, edited_at_ms: editedAt } : m))
+        );
+      } catch (err) {
+        pushToast(`編集エラー: ${String(err)}`, "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleDelete = useCallback(
+    async (msg: MessageDto) => {
+      try {
+        await invoke("delete_message", { scope: msg.scope, messageId: msg.id });
+        setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+        setReplyTo((cur) => (cur?.id === msg.id ? null : cur));
+        pushToast("メッセージを削除しました", "success");
+      } catch (err) {
+        pushToast(`削除エラー: ${String(err)}`, "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleCopy = useCallback(
+    (text: string) => {
+      navigator.clipboard
+        ?.writeText(text)
+        .then(() => pushToast("コピーしました", "success"))
+        .catch(() => pushToast("コピーに失敗しました", "error"));
+    },
+    [pushToast]
+  );
+
+  const openDownloads = useCallback(() => {
+    invoke("open_downloads_folder").catch((err) => pushToast(String(err), "error"));
+  }, [pushToast]);
+
+  const handleAttachmentSaved = useCallback(
+    (path: string) => {
+      pushToast(`保存しました: ${path}`, "success", { label: "フォルダを開く", onClick: openDownloads });
+    },
+    [pushToast, openDownloads]
+  );
+
+  const handleAttachmentError = useCallback((m: string) => pushToast(m, "error"), [pushToast]);
+  const handleImageClick = useCallback((url: string, name: string) => setLightboxImage({ url, name }), []);
 
   const handleJoinVoice = async (channelId: string) => {
+    if (joiningVoice) return;
+    setJoiningVoice(true);
     try {
-      if (!voiceEngineRef.current) {
-        voiceEngineRef.current = new VoiceEngine();
-      }
-      voiceEngineRef.current.muted = micMuted;
-      voiceEngineRef.current.setDeafened(speakerDeafened);
-      voiceEngineRef.current.setVolume(settings.outputVolume);
+      if (!voiceEngineRef.current) voiceEngineRef.current = new VoiceEngine();
+      const engine = voiceEngineRef.current;
+      engine.muted = micMuted;
+      engine.setDeafened(speakerDeafened);
+      engine.setVolume(settings.outputVolume);
 
-      await voiceEngineRef.current.start(
+      await engine.start(
         settings,
         (sampleRate, pcmBase64) => {
           invoke("send_voice_frame", { sampleRate, pcmBase64 }).catch(() => {});
@@ -520,10 +830,13 @@ export default function App() {
 
       await invoke("join_voice", { channelId });
       setVoiceChannel(channelId);
-      showToast("ボイス通話に接続しました");
+      pushToast("ボイス通話に接続しました", "success");
     } catch (err) {
-      showToast(`マイク取得または通話接続に失敗しました: ${String(err)}`);
       voiceEngineRef.current?.stop();
+      setSelfSpeaking(false);
+      pushToast(`マイク取得または通話接続に失敗しました: ${String(err)}`, "error");
+    } finally {
+      setJoiningVoice(false);
     }
   };
 
@@ -531,6 +844,7 @@ export default function App() {
     voiceEngineRef.current?.stop();
     setSelfSpeaking(false);
     setVoiceChannel(null);
+    lastAudioAtRef.current.clear();
     try {
       await invoke("leave_voice");
     } catch {
@@ -550,61 +864,76 @@ export default function App() {
     voiceEngineRef.current?.setDeafened(next);
   };
 
-  const handleDraftChange = (value: string) => {
-    setDraft(value);
-    if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
-    const scope = viewToScope(activeView);
-    invoke("send_typing", { scope, isTyping: true }).catch(() => {});
-    typingTimerRef.current = window.setTimeout(() => {
-      invoke("send_typing", { scope, isTyping: false }).catch(() => {});
-    }, 2000);
-  };
-
-  const handleCreateGroup = async () => {
-    const name = newGroupName.trim();
-    if (!name) return;
-    const members =
-      selectedMembers.length > 0 ? selectedMembers : peers.map((p) => p.peer_id);
+  const handleCreateGroup = async (name: string, members: string[]) => {
     try {
       const g = await invoke<GroupDto>("create_group", { name, members });
       setGroups((prev) => (prev.some((x) => x.id === g.id) ? prev : [...prev, g]));
       setActiveView({ kind: "group", group_id: g.id });
-      setNewGroupName("");
-      setSelectedMembers([]);
-      setShowGroupModal(false);
+      pushToast(`グループ「${g.name}」を作成しました`, "success");
     } catch (err) {
-      showToast(`グループ作成エラー: ${String(err)}`);
+      pushToast(`グループ作成エラー: ${String(err)}`, "error");
+      throw err;
+    }
+  };
+
+  const handleUpdateGroup = async (groupId: string, name: string, members: string[]) => {
+    try {
+      const g = await invoke<GroupDto>("update_group", { groupId, name, members });
+      setGroups((prev) => prev.map((x) => (x.id === g.id ? g : x)));
+      pushToast("グループを更新しました", "success");
+    } catch (err) {
+      pushToast(`グループ更新エラー: ${String(err)}`, "error");
+      throw err;
+    }
+  };
+
+  const handleLeaveGroup = async (groupId: string) => {
+    try {
+      await invoke("leave_group", { groupId });
+      setGroups((prev) => prev.filter((g) => g.id !== groupId));
+      setActiveView({ kind: "broadcast" });
+      pushToast("グループから退出しました", "info");
+    } catch (err) {
+      pushToast(`退出エラー: ${String(err)}`, "error");
+      throw err;
     }
   };
 
   const handleSaveDisplayName = async (name: string) => {
-    await invoke("set_display_name", { name });
-    setDisplayName(name);
-    showToast(`表示名を「${name}」に変更しました`);
+    try {
+      const applied = await invoke<string>("set_display_name", { name });
+      setDisplayName(applied);
+      pushToast(`表示名を「${applied}」に変更しました`, "success");
+    } catch (err) {
+      pushToast(`表示名の変更に失敗しました: ${String(err)}`, "error");
+    }
   };
 
   const handleClearHistory = async () => {
-    await invoke("clear_chat_history");
-    setMessages([]);
-    setReactions({});
-    showToast("ローカルのチャット履歴をクリアしました");
+    try {
+      await invoke("clear_chat_history");
+      setMessages([]);
+      setReactions({});
+      pushToast("ローカルのチャット履歴と添付ファイルを削除しました", "success");
+    } catch (err) {
+      pushToast(`履歴削除エラー: ${String(err)}`, "error");
+    }
   };
 
   const handleAutoReconnect = async () => {
     try {
       await invoke("auto_connect_wifi");
     } catch (err) {
-      showToast(`再接続エラー: ${String(err)}`);
+      pushToast(`再接続エラー: ${String(err)}`, "error");
     }
   };
 
   const handleScanRooms = async () => {
     setScanningRooms(true);
     try {
-      const rooms = await invoke<RoomDto[]>("scan_nearby_rooms");
-      setNearbyRooms(rooms);
+      setNearbyRooms(await invoke<RoomDto[]>("scan_nearby_rooms"));
     } catch (err) {
-      showToast(`スキャンエラー: ${String(err)}`);
+      pushToast(`スキャンエラー: ${String(err)}`, "error");
     } finally {
       setScanningRooms(false);
     }
@@ -613,99 +942,126 @@ export default function App() {
   const handleJoinRoom = async (ssid: string) => {
     try {
       await invoke("join_open_room", { ssid });
-      showToast(`${ssid} へ接続を開始しました`);
+      pushToast(`${ssid} へ接続を開始しました`, "info");
     } catch (err) {
-      showToast(`接続エラー: ${String(err)}`);
+      pushToast(`接続エラー: ${String(err)}`, "error");
     }
   };
 
   const handleManualConnect = async () => {
     const addr = manualAddr.trim();
-    if (!addr) return;
+    if (!addr || connectingManual) return;
+    setConnectingManual(true);
     try {
       await invoke("connect_manual_addr", { addr });
       setShowManualModal(false);
-      showToast(`${addr} へ接続しました`);
+      pushToast(`${addr} へ接続しました`, "success");
     } catch (err) {
-      showToast(`接続エラー: ${String(err)}`);
+      pushToast(`接続エラー: ${String(err)}`, "error");
+    } finally {
+      setConnectingManual(false);
     }
   };
 
-  const dmPeers = useMemo(() => {
-    const map = new Map<string, { peer_id: string; name: string; online: boolean }>();
-    for (const p of peers) {
-      map.set(p.peer_id, { peer_id: p.peer_id, name: p.display_name, online: true });
+  // ---------- Global keyboard shortcuts ----------
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+        return;
+      }
+      if (e.key === "Escape" && lightboxImage) {
+        setLightboxImage(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxImage]);
+
+  const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "Enter") {
+      const wantsSend = settings.enterToSend ? !e.shiftKey : e.ctrlKey || e.metaKey;
+      if (wantsSend) {
+        e.preventDefault();
+        handleSend();
+      }
+      return;
     }
-    for (const m of messages) {
-      if (m.scope.kind === "direct") {
-        const other = m.sender_id === selfPeerId ? m.scope.peer_id : m.sender_id;
-        if (!map.has(other)) {
-          map.set(other, {
-            peer_id: other,
-            name: m.sender_id === other ? m.sender_name : other.slice(0, 8),
-            online: false,
-          });
-        }
+    if (e.key === "Escape") {
+      if (replyTo) {
+        e.preventDefault();
+        setReplyTo(null);
+      }
+      return;
+    }
+    if (e.key === "ArrowUp" && !draft) {
+      const lastOwn = [...viewMessages].reverse().find((m) => m.sender_id === selfPeerId && m.content);
+      if (lastOwn) {
+        e.preventDefault();
+        setEditingId(lastOwn.id);
       }
     }
-    return Array.from(map.values());
-  }, [peers, messages, selfPeerId]);
+  };
 
-  const generalVoiceMembers = useMemo(() => {
-    const list: { id: string; name: string; isSelf: boolean }[] = [];
-    if (voiceChannel === "voice-general") {
-      list.push({ id: selfPeerId, name: displayName, isSelf: true });
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(e.clipboardData.files || []);
+    if (files.length > 0) {
+      e.preventDefault();
+      handleUploadFiles(files);
     }
-    for (const [pid, info] of Object.entries(voicePeers)) {
-      if (info.channel_id === "voice-general") {
-        list.push({ id: pid, name: info.display_name, isSelf: false });
-      }
-    }
-    return list;
-  }, [voiceChannel, voicePeers, selfPeerId, displayName]);
+  };
 
-  const typingList = Object.values(typingUsers);
-  const textSizeClass =
-    settings.fontSize === "sm"
-      ? "text-[13px]"
-      : settings.fontSize === "lg"
-      ? "text-[17px]"
-      : "text-[15px]";
+  const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
+
+  const canCompose = activePeerOnline && (activeView.kind !== "group" || activeGroup !== null);
+  const wifiOk = wifiStatus.state === "hosting" || wifiStatus.state === "joined";
 
   return (
     <div
-      className="flex h-screen w-screen bg-dc-bg text-dc-text overflow-hidden font-sans relative"
-      onDragOver={(e) => {
+      className={`flex h-screen w-screen bg-dc-bg text-dc-text overflow-hidden font-sans relative ${
+        settings.reduceMotion ? "reduce-motion" : ""
+      }`}
+      onDragEnter={(e) => {
+        if (!hasFiles(e)) return;
         e.preventDefault();
+        dragDepthRef.current += 1;
         setIsDraggingFile(true);
       }}
+      onDragOver={(e) => {
+        if (hasFiles(e)) e.preventDefault();
+      }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setIsDraggingFile(false);
+        if (!hasFiles(e)) return;
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setIsDraggingFile(false);
       }}
       onDrop={(e) => {
         e.preventDefault();
+        dragDepthRef.current = 0;
         setIsDraggingFile(false);
-        if (e.dataTransfer.files?.length) {
-          handleUploadFiles(e.dataTransfer.files);
+        if (!canCompose) {
+          pushToast("このチャンネルには今は送信できません", "error");
+          return;
         }
+        if (e.dataTransfer.files?.length) handleUploadFiles(e.dataTransfer.files);
       }}
     >
-      {/* Drag & Drop File Overlay */}
+      {/* Drag & Drop overlay */}
       {isDraggingFile && (
-        <div className="fixed inset-0 z-40 bg-dc-blurple/30 backdrop-blur-sm border-4 border-dashed border-dc-blurple flex items-center justify-center pointer-events-none">
-          <div className="bg-dc-rail px-8 py-6 rounded-2xl shadow-2xl text-center">
-            <Upload className="w-12 h-12 text-dc-blurple mx-auto mb-2" />
+        <div className="fixed inset-0 z-40 bg-dc-blurple/25 backdrop-blur-sm border-4 border-dashed border-dc-blurple flex items-center justify-center pointer-events-none animate-fade-in">
+          <div className="bg-dc-rail px-8 py-6 rounded-2xl shadow-2xl text-center animate-modal-in">
+            <Upload className="w-12 h-12 text-dc-blurple mx-auto mb-2 animate-drop-pulse" />
             <div className="text-lg font-bold text-white">
               ここにドロップして「{activeHeader.title}」へ送信
             </div>
-            <div className="text-xs text-dc-muted mt-1">
-              画像・動画・その他ファイル対応（最大 50MB）
-            </div>
+            <div className="text-xs text-dc-muted mt-1">画像・動画・その他ファイル対応（最大 50MB）</div>
           </div>
         </div>
       )}
 
-      {/* Hidden File Input */}
       <input
         ref={fileInputRef}
         type="file"
@@ -719,82 +1075,72 @@ export default function App() {
         }}
       />
 
-      {/* 1. Leftmost Server / Mode Rail */}
+      {/* 1. Server / mode rail */}
       <div className="w-[72px] bg-dc-rail flex flex-col items-center py-3 gap-2.5 shrink-0 border-r border-black/20">
-        <button
-          onClick={() => setActiveView({ kind: "broadcast" })}
+        <RailButton
+          active={activeView.kind === "broadcast"}
           title="DirectCord オープン空間（パスワード不要）"
-          className={`w-12 h-12 rounded-2xl flex items-center justify-center transition-all duration-150 ${
-            activeView.kind === "broadcast"
-              ? "bg-dc-blurple text-white rounded-2xl shadow-lg"
-              : "bg-dc-bg text-dc-text hover:bg-dc-blurple hover:text-white rounded-3xl hover:rounded-2xl"
-          }`}
+          onClick={() => setActiveView({ kind: "broadcast" })}
+          badge={unreadCounts["broadcast"]}
         >
           <Radio className="w-6 h-6" />
-        </button>
+        </RailButton>
 
         <div className="w-8 h-[2px] bg-white/10 rounded-full" />
 
-        <button
-          onClick={() => setShowGroupModal(true)}
+        <RailButton
           title="グループチャットを作成"
-          className="w-12 h-12 rounded-3xl hover:rounded-2xl bg-dc-bg text-dc-green hover:bg-dc-green hover:text-white flex items-center justify-center transition-all duration-150"
+          onClick={() => setGroupModal({ open: true, group: null })}
+          tone="green"
         >
-          <Plus className="w-6 h-6" />
-        </button>
+          <Plus className="w-6 h-6 transition-transform duration-200 group-hover:rotate-90" />
+        </RailButton>
 
-        <button
-          onClick={handleAutoReconnect}
-          title="Wi-Fi Direct を再スキャン＆自動接続"
-          className="w-12 h-12 rounded-3xl hover:rounded-2xl bg-dc-bg text-dc-muted hover:bg-dc-hover hover:text-white flex items-center justify-center transition-all duration-150"
-        >
+        <RailButton title="Wi-Fi Direct を再スキャン＆自動接続" onClick={handleAutoReconnect}>
           <RefreshCw
             className={`w-5 h-5 ${wifiStatus.state === "connecting" ? "animate-spin text-dc-yellow" : ""}`}
           />
-        </button>
+        </RailButton>
 
         <div className="mt-auto flex flex-col gap-2.5 items-center">
-          <button
-            onClick={() => setShowDiagPanel((v) => !v)}
+          <RailButton
+            active={showDiagPanel}
             title="接続ログ・周辺ルーム診断パネル"
-            className={`w-12 h-12 rounded-3xl hover:rounded-2xl flex items-center justify-center transition-all duration-150 ${
-              showDiagPanel
-                ? "bg-dc-blurple text-white rounded-2xl"
-                : "bg-dc-bg text-dc-muted hover:bg-dc-hover hover:text-white"
-            }`}
+            onClick={() => setShowDiagPanel((v) => !v)}
           >
             <Terminal className="w-5 h-5" />
-          </button>
-
-          <button
-            onClick={() => setShowManualModal(true)}
-            title="手動IP接続（LAN / ループバックテスト用）"
-            className="w-12 h-12 rounded-3xl hover:rounded-2xl bg-dc-bg text-dc-muted hover:bg-dc-hover hover:text-white flex items-center justify-center transition-all duration-150"
-          >
+          </RailButton>
+          <RailButton title="手動IP接続（LAN / ループバックテスト用）" onClick={() => setShowManualModal(true)}>
             <LinkIcon className="w-5 h-5" />
-          </button>
+          </RailButton>
         </div>
       </div>
 
-      {/* 2. Left Channel, Voice & DM Sidebar */}
+      {/* 2. Channel, voice & DM sidebar */}
       <div className="w-60 bg-dc-sidebar flex flex-col shrink-0">
         <div className="h-14 px-4 flex flex-col justify-center border-b border-black/25 shadow-sm">
           <div className="flex items-center justify-between">
             <span className="font-bold text-[15px] text-white tracking-tight">DirectCord</span>
             <span
-              className={`inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded font-medium ${
-                wifiStatus.state === "hosting" || wifiStatus.state === "joined"
+              className={`inline-flex items-center gap-1.5 text-[11px] px-1.5 py-0.5 rounded font-medium transition-colors duration-300 ${
+                wifiOk
                   ? "bg-dc-green/20 text-dc-green"
                   : wifiStatus.state === "connecting"
                   ? "bg-dc-yellow/20 text-dc-yellow"
                   : "bg-dc-red/20 text-dc-red"
               }`}
             >
-              {wifiStatus.state === "error" ? (
-                <WifiOff className="w-3 h-3" />
-              ) : (
-                <Wifi className="w-3 h-3" />
-              )}
+              <span className="relative flex w-2 h-2">
+                {wifiStatus.state === "connecting" && (
+                  <span className="absolute inline-flex h-full w-full rounded-full bg-dc-yellow opacity-75 animate-ping" />
+                )}
+                <span
+                  className={`relative inline-flex rounded-full w-2 h-2 ${
+                    wifiOk ? "bg-dc-green" : wifiStatus.state === "connecting" ? "bg-dc-yellow" : "bg-dc-red"
+                  }`}
+                />
+              </span>
+              {wifiStatus.state === "error" ? <WifiOff className="w-3 h-3" /> : <Wifi className="w-3 h-3" />}
               {wifiStatus.state === "hosting"
                 ? "ホスト"
                 : wifiStatus.state === "joined"
@@ -810,76 +1156,40 @@ export default function App() {
         </div>
 
         <div className="flex-1 overflow-y-auto px-2 py-3 space-y-5">
-          {/* Text Channels */}
+          {/* Text channels */}
           <div>
-            <div className="flex items-center justify-between px-2 mb-1 text-[11px] font-semibold uppercase tracking-wider text-dc-muted">
-              <span>テキストチャンネル</span>
-              <button
-                onClick={() => setShowGroupModal(true)}
-                className="hover:text-white transition-colors"
-                title="グループを作成"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            <button
+            <SectionHeader
+              label="テキストチャンネル"
+              action={{ title: "グループを作成", onClick: () => setGroupModal({ open: true, group: null }) }}
+            />
+            <ChannelButton
+              selected={activeView.kind === "broadcast"}
               onClick={() => setActiveView({ kind: "broadcast" })}
-              className={`w-full flex items-center justify-between px-2 py-1.5 rounded-md text-sm transition-colors ${
-                activeView.kind === "broadcast"
-                  ? "bg-dc-active text-white font-medium"
-                  : "text-dc-muted hover:bg-dc-hover hover:text-dc-text"
-              }`}
-            >
-              <span className="flex items-center gap-2 truncate">
-                <Radio className="w-4 h-4 text-dc-green shrink-0" />
-                <span className="truncate">全体（全員ブロードキャスト）</span>
-              </span>
-              {unreadCounts["broadcast"] ? (
-                <span className="bg-dc-red text-white text-[10px] font-bold px-1.5 rounded-full">
-                  {unreadCounts["broadcast"]}
-                </span>
-              ) : null}
-            </button>
-
-            {groups.map((g) => {
-              const isSelected = activeView.kind === "group" && activeView.group_id === g.id;
-              const unread = unreadCounts[`group:${g.id}`] || 0;
-              return (
-                <button
-                  key={g.id}
-                  onClick={() => setActiveView({ kind: "group", group_id: g.id })}
-                  className={`w-full flex items-center justify-between px-2 py-1.5 mt-0.5 rounded-md text-sm transition-colors ${
-                    isSelected
-                      ? "bg-dc-active text-white font-medium"
-                      : "text-dc-muted hover:bg-dc-hover hover:text-dc-text"
-                  }`}
-                >
-                  <span className="flex items-center gap-2 truncate">
-                    <Hash className="w-4 h-4 shrink-0 opacity-75" />
-                    <span className="truncate">{g.name}</span>
-                  </span>
-                  {unread > 0 ? (
-                    <span className="bg-dc-red text-white text-[10px] font-bold px-1.5 rounded-full">
-                      {unread}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
+              icon={<Radio className="w-4 h-4 text-dc-green shrink-0" />}
+              label="全体（全員ブロードキャスト）"
+              unread={unreadCounts["broadcast"]}
+            />
+            {groups.map((g) => (
+              <ChannelButton
+                key={g.id}
+                selected={activeView.kind === "group" && activeView.group_id === g.id}
+                onClick={() => setActiveView({ kind: "group", group_id: g.id })}
+                icon={<Hash className="w-4 h-4 shrink-0 opacity-75" />}
+                label={g.name}
+                unread={unreadCounts[`group:${g.id}`]}
+                onSettings={() => setGroupModal({ open: true, group: g })}
+              />
+            ))}
           </div>
 
-          {/* Voice Channel */}
+          {/* Voice channel */}
           <div>
-            <div className="px-2 mb-1 text-[11px] font-semibold uppercase tracking-wider text-dc-muted">
-              ボイスチャンネル
-            </div>
+            <SectionHeader label="ボイスチャンネル" />
             <button
               onClick={() =>
-                voiceChannel === "voice-general"
-                  ? handleLeaveVoice()
-                  : handleJoinVoice("voice-general")
+                voiceChannel === "voice-general" ? handleLeaveVoice() : handleJoinVoice("voice-general")
               }
+              disabled={joiningVoice}
               className={`w-full flex items-center justify-between px-2 py-1.5 rounded-md text-sm transition-colors ${
                 voiceChannel === "voice-general"
                   ? "bg-dc-green/20 text-white font-medium"
@@ -887,57 +1197,51 @@ export default function App() {
               }`}
             >
               <span className="flex items-center gap-2 truncate">
-                <Volume2
-                  className={`w-4 h-4 shrink-0 ${
-                    voiceChannel === "voice-general" ? "text-dc-green" : "opacity-75"
-                  }`}
-                />
+                {joiningVoice ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                ) : (
+                  <Volume2
+                    className={`w-4 h-4 shrink-0 ${voiceChannel === "voice-general" ? "text-dc-green" : "opacity-75"}`}
+                  />
+                )}
                 <span className="truncate">雑談ボイス（全員通話）</span>
               </span>
               {generalVoiceMembers.length > 0 && (
-                <span className="text-[11px] text-dc-green font-mono">
-                  {generalVoiceMembers.length}
-                </span>
+                <span className="text-[11px] text-dc-green font-mono">{generalVoiceMembers.length}</span>
               )}
             </button>
 
             {generalVoiceMembers.length > 0 && (
               <div className="pl-6 pr-2 mt-1 space-y-1">
-                {generalVoiceMembers.map((vm) => (
-                  <div key={vm.id} className="flex items-center gap-2 text-xs text-dc-text">
-                    <span
-                      className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold text-white ${
-                        vm.isSelf && selfSpeaking ? "ring-2 ring-dc-green" : ""
-                      }`}
-                      style={{
-                        backgroundColor: avatarColor(
-                          vm.id,
-                          vm.isSelf ? settings.customAvatarColor : null
-                        ),
-                      }}
-                    >
-                      {vm.name.slice(0, 1).toUpperCase()}
-                    </span>
-                    <span className="truncate">{vm.name}</span>
-                  </div>
-                ))}
+                {generalVoiceMembers.map((vm) => {
+                  const speaking = vm.isSelf ? selfSpeaking && !micMuted : speakingPeers.includes(vm.id);
+                  return (
+                    <div key={vm.id} className="flex items-center gap-2 text-xs text-dc-text animate-msg-in">
+                      <span
+                        className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold text-white transition-shadow ${
+                          speaking ? "ring-2 ring-dc-green animate-speaking" : ""
+                        }`}
+                        style={{ backgroundColor: avatarColor(vm.id, vm.isSelf ? settings.customAvatarColor : null) }}
+                      >
+                        {initial(vm.name)}
+                      </span>
+                      <span className={`truncate ${speaking ? "text-white" : ""}`}>{vm.name}</span>
+                      {vm.isSelf && micMuted && <MicOff className="w-3 h-3 text-dc-red shrink-0" />}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
 
-          {/* Direct Messages */}
+          {/* Direct messages */}
           <div>
-            <div className="px-2 mb-1 text-[11px] font-semibold uppercase tracking-wider text-dc-muted">
-              ダイレクトメッセージ (1対1)
-            </div>
+            <SectionHeader label="ダイレクトメッセージ (1対1)" />
             {dmPeers.length === 0 ? (
-              <div className="px-2 py-2 text-xs text-dc-muted/70">
-                近くのPCが接続されるとここに表示されます
-              </div>
+              <div className="px-2 py-2 text-xs text-dc-muted/70">近くのPCが接続されるとここに表示されます</div>
             ) : (
               dmPeers.map((p) => {
-                const isSelected =
-                  activeView.kind === "direct" && activeView.peer_id === p.peer_id;
+                const isSelected = activeView.kind === "direct" && activeView.peer_id === p.peer_id;
                 const unread = unreadCounts[`direct:${p.peer_id}`] || 0;
                 return (
                   <button
@@ -947,29 +1251,13 @@ export default function App() {
                       isSelected
                         ? "bg-dc-active text-white font-medium"
                         : "text-dc-muted hover:bg-dc-hover hover:text-dc-text"
-                    }`}
+                    } ${p.online ? "" : "opacity-60 hover:opacity-100"}`}
                   >
                     <span className="flex items-center gap-2.5 truncate">
-                      <span className="relative shrink-0">
-                        <span
-                          className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white"
-                          style={{ backgroundColor: avatarColor(p.peer_id) }}
-                        >
-                          {p.name.slice(0, 1).toUpperCase()}
-                        </span>
-                        <span
-                          className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-dc-sidebar ${
-                            p.online ? "bg-dc-green" : "bg-dc-muted"
-                          }`}
-                        />
-                      </span>
+                      <Avatar id={p.peer_id} name={p.name} size="w-7 h-7 text-xs" online={p.online} ringClass="border-dc-sidebar" />
                       <span className="truncate">{p.name}</span>
                     </span>
-                    {unread > 0 ? (
-                      <span className="bg-dc-red text-white text-[10px] font-bold px-1.5 rounded-full">
-                        {unread}
-                      </span>
-                    ) : null}
+                    <UnreadBadge count={unread} />
                   </button>
                 );
               })
@@ -977,12 +1265,16 @@ export default function App() {
           </div>
         </div>
 
-        {/* Active Voice Connection Bar */}
+        {/* Active voice connection bar */}
         {voiceChannel && (
-          <div className="bg-[#1e1f22] px-3 py-2 border-t border-white/10 flex items-center justify-between">
+          <div className="bg-[#1e1f22] px-3 py-2 border-t border-white/10 flex items-center justify-between animate-slide-up">
             <div className="min-w-0">
               <div className="text-xs font-semibold text-dc-green flex items-center gap-1">
-                <Volume2 className="w-3.5 h-3.5" /> 音声接続済み
+                <span className="relative flex w-2 h-2 mr-0.5">
+                  <span className="absolute inline-flex h-full w-full rounded-full bg-dc-green opacity-75 animate-ping" />
+                  <span className="relative inline-flex rounded-full w-2 h-2 bg-dc-green" />
+                </span>
+                音声接続済み
               </div>
               <div className="text-[11px] text-dc-muted truncate">
                 {voiceChannel === "voice-general" ? "雑談ボイス" : "1対1 通話"}
@@ -998,280 +1290,208 @@ export default function App() {
           </div>
         )}
 
-        {/* Bottom Self Profile & Audio Controls */}
+        {/* Self profile & audio controls */}
         <div className="h-[56px] bg-dc-panel px-2.5 flex items-center justify-between border-t border-black/20">
-          <div className="flex items-center gap-2 min-w-0">
+          <button
+            onClick={() => setShowSettingsModal(true)}
+            className="flex items-center gap-2 min-w-0 rounded-md px-1 py-1 hover:bg-dc-hover transition-colors text-left"
+            title="プロフィール設定"
+          >
             <div className="relative shrink-0">
               <div
-                className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold text-white ${
-                  selfSpeaking ? "ring-2 ring-dc-green" : ""
+                className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold text-white transition-shadow ${
+                  selfSpeaking && !micMuted ? "ring-2 ring-dc-green animate-speaking" : ""
                 }`}
-                style={{
-                  backgroundColor: avatarColor(selfPeerId, settings.customAvatarColor),
-                }}
+                style={{ backgroundColor: avatarColor(selfPeerId, settings.customAvatarColor) }}
               >
-                {displayName.slice(0, 1).toUpperCase()}
+                {initial(displayName)}
               </div>
               <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-dc-green border-2 border-dc-panel" />
             </div>
             <div className="min-w-0">
-              <div className="text-sm font-semibold text-white truncate leading-tight">
-                {displayName}
-              </div>
-              <div className="text-[11px] text-dc-muted font-mono leading-tight">
-                #{selfShortId}
-              </div>
+              <div className="text-sm font-semibold text-white truncate leading-tight">{displayName}</div>
+              <div className="text-[11px] text-dc-muted font-mono leading-tight">#{selfShortId}</div>
             </div>
-          </div>
+          </button>
 
           <div className="flex items-center gap-0.5 shrink-0">
-            <button
-              onClick={toggleMute}
+            <IconButton
               title={micMuted ? "マイクのミュートを解除" : "マイクをミュート"}
-              className={`p-1.5 rounded hover:bg-dc-hover transition-colors ${
-                micMuted ? "text-dc-red" : "text-dc-muted hover:text-white"
-              }`}
+              onClick={toggleMute}
+              danger={micMuted}
             >
               {micMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-            </button>
-            <button
-              onClick={toggleDeafen}
+            </IconButton>
+            <IconButton
               title={speakerDeafened ? "スピーカーミュートを解除" : "スピーカーをミュート"}
-              className={`p-1.5 rounded hover:bg-dc-hover transition-colors ${
-                speakerDeafened ? "text-dc-red" : "text-dc-muted hover:text-white"
-              }`}
+              onClick={toggleDeafen}
+              danger={speakerDeafened}
             >
-              {speakerDeafened ? (
-                <HeadphoneOff className="w-4 h-4" />
-              ) : (
-                <Headphones className="w-4 h-4" />
-              )}
-            </button>
-            <button
-              onClick={() => setShowSettingsModal(true)}
-              title="ユーザー設定"
-              className="p-1.5 rounded hover:bg-dc-hover text-dc-muted hover:text-white transition-colors"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
+              {speakerDeafened ? <HeadphoneOff className="w-4 h-4" /> : <Headphones className="w-4 h-4" />}
+            </IconButton>
+            <IconButton title="ユーザー設定" onClick={() => setShowSettingsModal(true)}>
+              <Settings className="w-4 h-4 transition-transform duration-500 hover:rotate-90" />
+            </IconButton>
           </div>
         </div>
       </div>
 
-      {/* 3. Center Chat Area */}
+      {/* 3. Center chat area */}
       <div className="flex-1 flex flex-col min-w-0 bg-dc-bg">
-        {/* Chat Header */}
+        {/* Chat header */}
         <div className="h-14 px-5 flex items-center justify-between gap-3 border-b border-black/25 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            {activeHeader.icon}
-            <span className="font-bold text-white text-[15px] truncate">
-              {activeHeader.title}
-            </span>
+          <div className="flex items-center gap-2.5 min-w-0" key={curKey}>
+            <span className="animate-fade-in">{activeHeader.icon}</span>
+            <span className="font-bold text-white text-[15px] truncate animate-fade-in">{activeHeader.title}</span>
+            {activeView.kind === "direct" && (
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${activePeerOnline ? "bg-dc-green" : "bg-dc-muted"}`}
+                title={activePeerOnline ? "オンライン" : "オフライン"}
+              />
+            )}
             <span className="text-xs text-dc-muted hidden lg:inline truncate border-l border-white/10 pl-2.5">
               {activeHeader.subtitle}
             </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {activeGroup && (
+              <IconButton title="グループ設定" onClick={() => setGroupModal({ open: true, group: activeGroup })}>
+                <Users className="w-4 h-4" />
+              </IconButton>
+            )}
             {activeView.kind === "direct" && (
-              <button
+              <DmCallButton
+                inCall={voiceChannel === dmVoiceChannelId(selfPeerId, activeView.peer_id)}
+                disabled={!activePeerOnline || joiningVoice}
                 onClick={() => {
                   const ch = dmVoiceChannelId(selfPeerId, activeView.peer_id);
                   if (voiceChannel === ch) handleLeaveVoice();
                   else handleJoinVoice(ch);
                 }}
-                title="1対1 音声通話を開始 / 終了"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                  voiceChannel === dmVoiceChannelId(selfPeerId, activeView.peer_id)
-                    ? "bg-dc-red text-white"
-                    : "bg-dc-green/20 hover:bg-dc-green text-dc-green hover:text-white"
-                }`}
-              >
-                <Phone className="w-3.5 h-3.5" />
-                {voiceChannel === dmVoiceChannelId(selfPeerId, activeView.peer_id)
-                  ? "通話終了"
-                  : "通話"}
-              </button>
+              />
             )}
 
             <div className="relative flex items-center">
               <Search className="w-3.5 h-3.5 text-dc-muted absolute left-2.5 pointer-events-none" />
               <input
+                ref={searchRef}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="履歴を検索"
-                className="w-36 focus:w-48 transition-all bg-dc-rail text-xs text-white placeholder-dc-muted pl-7 pr-6 py-1.5 rounded-md outline-none"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setSearchQuery("");
+                    searchRef.current?.blur();
+                  }
+                }}
+                placeholder="検索 (Ctrl+F)"
+                className="w-36 focus:w-56 transition-all duration-200 bg-dc-rail text-xs text-white placeholder-dc-muted pl-7 pr-12 py-1.5 rounded-md outline-none focus:ring-1 focus:ring-dc-blurple/60"
               />
               {searchQuery && (
-                <button
-                  onClick={() => setSearchQuery("")}
-                  className="absolute right-2 text-dc-muted hover:text-white"
-                >
-                  <X className="w-3 h-3" />
-                </button>
+                <>
+                  <span className="absolute right-6 text-[10px] text-dc-muted font-mono animate-fade-in">
+                    {visibleMessages.length}
+                  </span>
+                  <button
+                    onClick={() => setSearchQuery("")}
+                    className="absolute right-2 text-dc-muted hover:text-white"
+                    aria-label="検索をクリア"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </>
               )}
             </div>
           </div>
         </div>
 
-        {/* Toast Banner */}
-        {statusToast && (
-          <div className="mx-4 mt-2 px-3 py-2 rounded bg-dc-blurple/90 text-white text-xs flex items-center justify-between">
-            <span>{statusToast}</span>
-            <button onClick={() => setStatusToast(null)}>
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-        {/* Messages Feed */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-0.5 select-text">
-          {visibleMessages.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-center text-dc-muted">
-              <div className="w-16 h-16 rounded-full bg-dc-sidebar flex items-center justify-center mb-3">
-                {activeHeader.icon}
-              </div>
-              <h2 className="text-xl font-bold text-white mb-1">
-                {searchQuery ? "一致するメッセージがありません" : `${activeHeader.title} へようこそ`}
-              </h2>
-              <p className="text-sm max-w-md">
-                {searchQuery
-                  ? "検索キーワードを変更してみてください。"
-                  : "テキスト・Markdown・画像・動画・ファイルのドラッグ＆ドロップに対応しています。"}
-              </p>
-            </div>
-          ) : (
-            visibleMessages.map((msg, idx) => {
-              const prev = idx > 0 ? visibleMessages[idx - 1] : null;
-              const compact =
-                settings.compactMode ||
-                (!msg.reply_to &&
-                  prev !== null &&
-                  prev.sender_id === msg.sender_id &&
-                  msg.timestamp_ms - prev.timestamp_ms < 5 * 60 * 1000);
-              const repliedMsg = msg.reply_to ? messageById.get(msg.reply_to) : null;
-              const msgReactions = reactions[msg.id] || {};
-              const reactionEntries = Object.entries(msgReactions);
-
-              return (
-                <div
-                  key={msg.id}
-                  className={`group relative flex gap-3.5 px-2 py-0.5 rounded hover:bg-black/10 ${
-                    compact ? "" : "mt-3 pt-1"
-                  }`}
-                >
-                  {/* Hover Action Bar (Quick Reactions + Reply) */}
-                  <div className="hidden group-hover:flex items-center gap-0.5 absolute -top-3.5 right-3 bg-dc-sidebar border border-white/10 rounded-md shadow-lg px-1 py-0.5 z-10">
-                    {QUICK_EMOJIS.map((em) => (
-                      <button
-                        key={em}
-                        onClick={() => handleToggleReaction(msg, em)}
-                        className="w-6 h-6 rounded hover:bg-dc-hover flex items-center justify-center text-sm"
-                        title={`${em} でリアクション`}
-                      >
-                        {em}
-                      </button>
-                    ))}
-                    <div className="w-[1px] h-4 bg-white/10 mx-0.5" />
-                    <button
-                      onClick={() => setReplyTo(msg)}
-                      className="p-1 rounded hover:bg-dc-hover text-dc-muted hover:text-white"
-                      title="このメッセージに返信"
-                    >
-                      <Reply className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  {compact ? (
-                    <div className="w-10 shrink-0 text-[10px] text-dc-muted/0 group-hover:text-dc-muted text-right pt-1 font-mono">
-                      {formatTime(msg.timestamp_ms)}
-                    </div>
-                  ) : (
-                    <div
-                      className="w-10 h-10 rounded-full shrink-0 flex items-center justify-center text-sm font-bold text-white mt-0.5"
-                      style={{
-                        backgroundColor: avatarColor(
-                          msg.sender_id,
-                          msg.sender_id === selfPeerId ? settings.customAvatarColor : null
-                        ),
-                      }}
-                    >
-                      {msg.sender_name.slice(0, 1).toUpperCase()}
-                    </div>
-                  )}
-
-                  <div className="min-w-0 flex-1">
-                    {repliedMsg && (
-                      <div className="flex items-center gap-1.5 text-xs text-dc-muted mb-0.5 pl-2 border-l-2 border-dc-blurple/70 truncate">
-                        <Reply className="w-3 h-3 shrink-0" />
-                        <span className="font-medium text-dc-text">{repliedMsg.sender_name}:</span>
-                        <span className="truncate">
-                          {repliedMsg.content || repliedMsg.attachment?.file_name || "添付ファイル"}
-                        </span>
-                      </div>
-                    )}
-
-                    {!compact && (
-                      <div className="flex items-baseline gap-2">
-                        <span className="font-semibold text-[15px] text-white">
-                          {msg.sender_name}
-                        </span>
-                        {msg.sender_id === selfPeerId && (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-dc-blurple/30 text-indigo-300 font-medium">
-                            あなた
-                          </span>
-                        )}
-                        <span className="text-[11px] text-dc-muted">
-                          {formatTime(msg.timestamp_ms)}
-                        </span>
-                      </div>
-                    )}
-
-                    {msg.content && (
-                      <div className={`${textSizeClass} text-dc-text`}>
-                        <MarkdownText text={msg.content} />
-                      </div>
-                    )}
-
-                    {msg.attachment && (
-                      <AttachmentView
-                        attachment={msg.attachment}
-                        onImageClick={(url, name) => setLightboxImage({ url, name })}
-                      />
-                    )}
-
-                    {reactionEntries.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 mt-1.5">
-                        {reactionEntries.map(([emoji, peerList]) => {
-                          const mine = peerList.includes(selfPeerId);
-                          return (
-                            <button
-                              key={emoji}
-                              onClick={() => handleToggleReaction(msg, emoji)}
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs border transition-colors ${
-                                mine
-                                  ? "bg-dc-blurple/25 border-dc-blurple text-white"
-                                  : "bg-dc-sidebar border-white/10 text-dc-text hover:border-white/25"
-                              }`}
-                            >
-                              <span>{emoji}</span>
-                              <span className="font-mono text-[11px]">{peerList.length}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+        {/* Messages feed */}
+        <div className="relative flex-1 min-h-0">
+          <div
+            ref={feedRef}
+            onScroll={handleFeedScroll}
+            className="h-full overflow-y-auto px-5 py-4 select-text"
+          >
+            {!loaded ? (
+              <FeedSkeleton />
+            ) : visibleMessages.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center text-dc-muted animate-fade-in" key={`empty-${curKey}`}>
+                <div className="w-16 h-16 rounded-full bg-dc-sidebar flex items-center justify-center mb-3 animate-pop">
+                  {searchQuery ? <Search className="w-6 h-6" /> : activeHeader.icon}
                 </div>
-              );
-            })
+                <h2 className="text-xl font-bold text-white mb-1">
+                  {searchQuery ? "一致するメッセージがありません" : `${activeHeader.title} へようこそ`}
+                </h2>
+                <p className="text-sm max-w-md">
+                  {searchQuery
+                    ? "検索キーワードを変更してみてください。"
+                    : "テキスト・Markdown・画像・動画・ファイルのドラッグ＆ドロップ、クリップボード画像の貼り付けに対応しています。"}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-0.5 pb-1">
+                {visibleMessages.map((msg, idx) => {
+                  const prev = idx > 0 ? visibleMessages[idx - 1] : null;
+                  const newDay = !prev || dayKey(prev.timestamp_ms) !== dayKey(msg.timestamp_ms);
+                  const compact =
+                    settings.compactMode ||
+                    (!newDay &&
+                      !msg.reply_to &&
+                      prev !== null &&
+                      prev.sender_id === msg.sender_id &&
+                      msg.timestamp_ms - prev.timestamp_ms < 5 * 60 * 1000);
+                  return (
+                    <React.Fragment key={msg.id}>
+                      {newDay && <DaySeparator label={dayLabel(msg.timestamp_ms)} />}
+                      <MessageItem
+                        msg={msg}
+                        compact={compact}
+                        selfPeerId={selfPeerId}
+                        selfAvatarColor={settings.customAvatarColor}
+                        repliedMsg={msg.reply_to ? messageById.get(msg.reply_to) : null}
+                        reactions={reactions[msg.id]}
+                        peerNames={peerNames}
+                        textSizeClass={textSizeClass}
+                        highlight={searchTerm}
+                        isNew={newIdsRef.current.has(msg.id)}
+                        isFlashing={flashId === msg.id}
+                        isEditing={editingId === msg.id}
+                        onReact={handleToggleReaction}
+                        onReply={handleReply}
+                        onStartEdit={handleStartEdit}
+                        onCancelEdit={handleCancelEdit}
+                        onSaveEdit={handleSaveEdit}
+                        onDelete={handleDelete}
+                        onJumpTo={jumpToMessage}
+                        onImageClick={handleImageClick}
+                        onSaved={handleAttachmentSaved}
+                        onError={handleAttachmentError}
+                        onCopy={handleCopy}
+                      />
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Jump-to-latest pill */}
+          {!atBottom && visibleMessages.length > 0 && (
+            <button
+              onClick={() => scrollToBottom(!settings.reduceMotion)}
+              className={`absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full shadow-lg text-xs font-semibold animate-slide-up transition-colors ${
+                newBelow > 0 ? "bg-dc-blurple hover:bg-dc-blurpleHover text-white" : "bg-dc-rail hover:bg-dc-hover text-dc-text"
+              }`}
+            >
+              <ArrowDown className="w-3.5 h-3.5" />
+              {newBelow > 0 ? `新着メッセージ ${newBelow}件` : "最新へ移動"}
+            </button>
           )}
-          <div ref={bottomRef} />
         </div>
 
-        {/* Collapsible Diagnostic Log & Nearby Rooms Drawer */}
+        {/* Diagnostic log & nearby rooms drawer */}
         {showDiagPanel && (
-          <div className="h-52 bg-dc-rail border-t border-white/10 flex flex-col shrink-0">
+          <div className="h-52 bg-dc-rail border-t border-white/10 flex flex-col shrink-0 animate-slide-up">
             <div className="px-4 py-1.5 bg-dc-panel flex items-center justify-between text-xs border-b border-black/30">
               <div className="flex items-center gap-2 font-semibold text-white">
                 <Terminal className="w-3.5 h-3.5 text-dc-blurple" />
@@ -1280,16 +1500,20 @@ export default function App() {
               </div>
               <div className="flex items-center gap-2">
                 <button
-                  onClick={handleScanRooms}
-                  disabled={scanningRooms}
-                  className="px-2 py-0.5 rounded bg-dc-blurple hover:bg-dc-blurpleHover disabled:opacity-50 text-white text-[11px]"
+                  onClick={() => handleCopy(logs.map((l) => `[${formatLogTime(l.timestamp_ms)}] ${l.message}`).join("\n"))}
+                  className="px-2 py-0.5 rounded bg-dc-hover hover:bg-dc-active text-dc-text text-[11px] inline-flex items-center gap-1"
                 >
-                  {scanningRooms ? "スキャン中..." : "周辺空間をスキャン"}
+                  <Copy className="w-3 h-3" /> ログをコピー
                 </button>
                 <button
-                  onClick={() => setShowDiagPanel(false)}
-                  className="text-dc-muted hover:text-white"
+                  onClick={handleScanRooms}
+                  disabled={scanningRooms}
+                  className="px-2 py-0.5 rounded bg-dc-blurple hover:bg-dc-blurpleHover disabled:opacity-50 text-white text-[11px] inline-flex items-center gap-1"
                 >
+                  {scanningRooms && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {scanningRooms ? "スキャン中..." : "周辺空間をスキャン"}
+                </button>
+                <button onClick={() => setShowDiagPanel(false)} className="text-dc-muted hover:text-white" aria-label="閉じる">
                   <X className="w-4 h-4" />
                 </button>
               </div>
@@ -1298,7 +1522,7 @@ export default function App() {
             <div className="flex-1 flex min-h-0">
               <div className="flex-1 overflow-y-auto p-2.5 font-mono text-[11px] space-y-1 select-text border-r border-white/10">
                 {logs.map((entry, idx) => (
-                  <div key={idx} className="text-dc-text/90 break-all">
+                  <div key={idx} className={`break-all ${logTone(entry.message)}`}>
                     <span className="text-dc-muted mr-2">[{formatLogTime(entry.timestamp_ms)}]</span>
                     <span>{entry.message}</span>
                   </div>
@@ -1307,19 +1531,12 @@ export default function App() {
               </div>
 
               <div className="w-60 overflow-y-auto p-2.5 space-y-1.5">
-                <div className="text-[11px] font-semibold text-dc-muted">
-                  検出された周辺空間 ({nearbyRooms.length})
-                </div>
+                <div className="text-[11px] font-semibold text-dc-muted">検出された周辺空間 ({nearbyRooms.length})</div>
                 {nearbyRooms.length === 0 ? (
-                  <div className="text-[11px] text-dc-muted/70">
-                    「周辺空間をスキャン」で周囲のホスト一覧を表示
-                  </div>
+                  <div className="text-[11px] text-dc-muted/70">「周辺空間をスキャン」で周囲のホスト一覧を表示</div>
                 ) : (
                   nearbyRooms.map((r) => (
-                    <div
-                      key={r.ssid}
-                      className="p-2 rounded bg-dc-sidebar flex items-center justify-between gap-2"
-                    >
+                    <div key={r.ssid} className="p-2 rounded bg-dc-sidebar flex items-center justify-between gap-2 animate-msg-in">
                       <div className="min-w-0">
                         <div className="text-xs font-medium text-white truncate">{r.room_name}</div>
                         <div className="text-[10px] text-dc-muted font-mono truncate">{r.ssid}</div>
@@ -1327,7 +1544,7 @@ export default function App() {
                       {r.is_open && (
                         <button
                           onClick={() => handleJoinRoom(r.ssid)}
-                          className="px-2 py-1 rounded bg-dc-green hover:opacity-90 text-white text-[11px] shrink-0"
+                          className="px-2 py-1 rounded bg-dc-green hover:brightness-110 text-white text-[11px] shrink-0 transition"
                         >
                           参加
                         </button>
@@ -1340,25 +1557,34 @@ export default function App() {
           </div>
         )}
 
-        {/* Typing Indicator */}
+        {/* Typing / upload status */}
         <div className="h-5 px-5 text-xs text-dc-muted flex items-center">
-          {uploadingFile ? (
-            <span className="text-dc-blurple font-medium">ファイルを送信中...</span>
-          ) : typingList.length > 0 ? (
-            <span>
-              <strong className="text-dc-text">{typingList.join(", ")}</strong> が入力中...
+          {uploading ? (
+            <span className="text-dc-blurple font-medium inline-flex items-center gap-1.5 animate-fade-in">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              {uploading.name} を送信中...
+              {uploading.total > 1 && ` (${uploading.index}/${uploading.total})`}
+            </span>
+          ) : typingHere.length > 0 ? (
+            <span className="inline-flex items-center gap-1.5 animate-fade-in">
+              <TypingDots />
+              <span>
+                <strong className="text-dc-text">
+                  {typingHere.length > 3 ? `${typingHere.length}人` : typingHere.join(", ")}
+                </strong>{" "}
+                が入力中...
+              </span>
             </span>
           ) : null}
         </div>
 
-        {/* Reply Banner */}
+        {/* Reply banner */}
         {replyTo && (
-          <div className="mx-4 px-3 py-1.5 rounded-t-lg bg-dc-sidebar border-x border-t border-white/10 flex items-center justify-between text-xs text-dc-muted">
+          <div className="mx-4 px-3 py-1.5 rounded-t-lg bg-dc-sidebar border-x border-t border-white/10 flex items-center justify-between text-xs text-dc-muted animate-slide-up">
             <span className="truncate">
-              <strong className="text-white">{replyTo.sender_name}</strong> への返信:{" "}
-              {replyTo.content || replyTo.attachment?.file_name || "添付ファイル"}
+              <strong className="text-white">{replyTo.sender_name}</strong> への返信: {messagePreview(replyTo)}
             </span>
-            <button onClick={() => setReplyTo(null)} className="hover:text-white ml-2">
+            <button onClick={() => setReplyTo(null)} className="hover:text-white ml-2" aria-label="返信をキャンセル">
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -1366,46 +1592,63 @@ export default function App() {
 
         {/* Composer */}
         <div className="px-4 pb-5 pt-0.5 shrink-0">
-          <div
-            className={`bg-dc-input flex items-end px-3 py-2 gap-2 ${
-              replyTo ? "rounded-b-lg" : "rounded-lg"
-            }`}
-          >
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              disabled={uploadingFile}
-              title="画像・動画・ファイルを添付（ドラッグ＆ドロップも可）"
-              className="p-2 rounded-md hover:bg-dc-hover text-dc-muted hover:text-white transition-colors shrink-0"
+          {!canCompose ? (
+            <div className="rounded-lg bg-dc-input/60 px-4 py-3 text-sm text-dc-muted flex items-center gap-2 animate-fade-in">
+              <WifiOff className="w-4 h-4 shrink-0" />
+              {activeView.kind === "direct"
+                ? `${activeHeader.title} はオフラインです。再接続すると送信できます。`
+                : "このグループには参加していません。"}
+            </div>
+          ) : (
+            <div
+              className={`bg-dc-input flex items-end px-3 py-2 gap-2 transition-shadow focus-within:ring-1 focus-within:ring-dc-blurple/40 ${
+                replyTo ? "rounded-b-lg" : "rounded-lg"
+              }`}
             >
-              <Paperclip className="w-5 h-5" />
-            </button>
-            <textarea
-              rows={1}
-              value={draft}
-              onChange={(e) => handleDraftChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  handleSend();
-                }
-              }}
-              placeholder={`${activeHeader.title} にメッセージを送信... (**太字**, \`コード\`, ファイルD&D対応)`}
-              className="flex-1 bg-transparent text-dc-text placeholder-dc-muted text-[15px] resize-none outline-none max-h-36 py-1"
-            />
-            <button
-              onClick={handleSend}
-              disabled={!draft.trim()}
-              className="p-2 rounded-md bg-dc-blurple hover:bg-dc-blurpleHover disabled:opacity-40 text-white transition-colors shrink-0"
-              title="送信"
-            >
-              <Send className="w-4 h-4" />
-            </button>
-          </div>
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                disabled={!!uploading}
+                title="画像・動画・ファイルを添付（ドラッグ＆ドロップ・貼り付けも可）"
+                className="p-2 rounded-md hover:bg-dc-hover text-dc-muted hover:text-white transition-colors shrink-0 disabled:opacity-40"
+              >
+                <Paperclip className="w-5 h-5" />
+              </button>
+              <textarea
+                ref={composerRef}
+                rows={1}
+                value={draft}
+                onChange={(e) => handleDraftChange(e.target.value)}
+                onKeyDown={handleComposerKeyDown}
+                onPaste={handlePaste}
+                placeholder={`${activeHeader.title} にメッセージを送信${
+                  settings.enterToSend ? "" : "（Ctrl+Enterで送信）"
+                }`}
+                className="flex-1 bg-transparent text-dc-text placeholder-dc-muted text-[15px] resize-none outline-none py-1.5 leading-6"
+              />
+              {draft.length > MAX_MESSAGE_CHARS - 1000 && (
+                <span
+                  className={`self-center text-[11px] font-mono shrink-0 ${
+                    draft.length > MAX_MESSAGE_CHARS ? "text-dc-red" : "text-dc-muted"
+                  }`}
+                >
+                  {MAX_MESSAGE_CHARS - draft.length}
+                </span>
+              )}
+              <button
+                onClick={handleSend}
+                disabled={!draft.trim() || draft.length > MAX_MESSAGE_CHARS}
+                className="p-2 rounded-md bg-dc-blurple hover:bg-dc-blurpleHover disabled:opacity-40 disabled:scale-95 text-white transition-all shrink-0 active:scale-90"
+                title="送信"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* 4. Right Online Members Sidebar */}
-      <div className="w-56 bg-dc-sidebar border-l border-black/20 flex flex-col shrink-0 hidden sm:flex">
+      {/* 4. Online members sidebar */}
+      <div className="w-56 bg-dc-sidebar border-l border-black/20 flex-col shrink-0 hidden md:flex">
         <div className="h-14 px-4 flex items-center gap-2 border-b border-black/25 text-xs font-semibold uppercase tracking-wider text-dc-muted">
           <Users className="w-4 h-4" />
           <span>オンライン — {peers.length + 1}</span>
@@ -1413,21 +1656,15 @@ export default function App() {
 
         <div className="flex-1 overflow-y-auto p-2.5 space-y-1">
           <div className="flex items-center gap-2.5 px-2 py-1.5 rounded-md">
-            <div className="relative shrink-0">
-              <div
-                className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold text-white"
-                style={{
-                  backgroundColor: avatarColor(selfPeerId, settings.customAvatarColor),
-                }}
-              >
-                {displayName.slice(0, 1).toUpperCase()}
-              </div>
-              <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-dc-green border-2 border-dc-sidebar" />
-            </div>
+            <Avatar
+              id={selfPeerId}
+              name={displayName}
+              color={settings.customAvatarColor}
+              online
+              ringClass="border-dc-sidebar"
+            />
             <div className="min-w-0">
-              <div className="text-sm font-medium text-white truncate">
-                {displayName} (自分)
-              </div>
+              <div className="text-sm font-medium text-white truncate">{displayName} (自分)</div>
               <div className="text-[11px] text-dc-muted font-mono">#{selfShortId}</div>
             </div>
           </div>
@@ -1437,44 +1674,57 @@ export default function App() {
               key={p.peer_id}
               onClick={() => setActiveView({ kind: "direct", peer_id: p.peer_id })}
               title="クリックして1対1 DMを開く"
-              className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-md hover:bg-dc-hover transition-colors text-left"
+              className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-md hover:bg-dc-hover transition-colors text-left animate-msg-in"
             >
-              <div className="relative shrink-0">
-                <div
-                  className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold text-white"
-                  style={{ backgroundColor: avatarColor(p.peer_id) }}
-                >
-                  {p.display_name.slice(0, 1).toUpperCase()}
-                </div>
-                <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-dc-green border-2 border-dc-sidebar" />
-              </div>
+              <Avatar id={p.peer_id} name={p.display_name} online ringClass="border-dc-sidebar" />
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-medium text-dc-text truncate">
-                  {p.display_name}
+                <div className="text-sm font-medium text-dc-text truncate">{p.display_name}</div>
+                <div className="text-[11px] text-dc-muted font-mono truncate">
+                  {voicePeers[p.peer_id] ? "🔊 通話中" : `#${p.short_id}`}
                 </div>
-                <div className="text-[11px] text-dc-muted font-mono">#{p.short_id}</div>
               </div>
             </button>
           ))}
+
+          {peers.length === 0 && loaded && (
+            <div className="flex flex-col items-center text-center px-3 py-8 text-dc-muted animate-fade-in">
+              <div className="relative w-16 h-16 mb-3 flex items-center justify-center">
+                <span className="absolute inset-0 rounded-full border-2 border-dc-blurple/60 animate-radar" />
+                <span
+                  className="absolute inset-0 rounded-full border-2 border-dc-blurple/60 animate-radar"
+                  style={{ animationDelay: "1.2s" }}
+                />
+                <Wifi className="w-6 h-6 text-dc-blurple relative" />
+              </div>
+              <div className="text-xs font-medium text-dc-text">近くのPCを探しています…</div>
+              <div className="text-[11px] mt-1 leading-relaxed">
+                相手のPCでも DirectCord を起動してください。見つからない場合は左下の
+                <Terminal className="w-3 h-3 inline mx-0.5" />
+                から診断できます。
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Image Lightbox Modal */}
+      {/* Image lightbox */}
       {lightboxImage && (
         <div
           onClick={() => setLightboxImage(null)}
-          className="fixed inset-0 z-50 bg-black/85 flex flex-col items-center justify-center p-6 cursor-zoom-out"
+          className="fixed inset-0 z-50 bg-black/85 flex flex-col items-center justify-center p-6 cursor-zoom-out animate-fade-in"
         >
           <img
             src={lightboxImage.url}
             alt={lightboxImage.name}
-            className="max-w-full max-h-[85vh] rounded-lg shadow-2xl"
+            className="max-w-full max-h-[85vh] rounded-lg shadow-2xl animate-modal-in"
           />
-          <div className="mt-3 text-xs text-dc-muted">{lightboxImage.name}</div>
+          <div className="mt-3 flex items-center gap-3 text-xs text-dc-muted">
+            <span>{lightboxImage.name}</span>
+            <span className="opacity-60">Esc / クリックで閉じる</span>
+          </div>
         </div>
       )}
 
-      {/* Full Settings Modal */}
       <SettingsModal
         open={showSettingsModal}
         onClose={() => setShowSettingsModal(false)}
@@ -1490,113 +1740,280 @@ export default function App() {
         onClearHistory={handleClearHistory}
       />
 
-      {/* Modal: Create Group */}
-      {showGroupModal && (
-        <div className="fixed inset-0 bg-black/65 flex items-center justify-center z-50">
-          <div className="bg-dc-bg w-full max-w-md rounded-xl shadow-2xl border border-white/10 p-5">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-bold text-white">グループチャットを作成</h3>
-              <button
-                onClick={() => setShowGroupModal(false)}
-                className="text-dc-muted hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <label className="block text-xs font-semibold uppercase text-dc-muted mb-1.5">
-              グループ名
-            </label>
-            <input
-              value={newGroupName}
-              onChange={(e) => setNewGroupName(e.target.value)}
-              placeholder="例: 開発チーム / ゲーム雑談"
-              className="w-full px-3 py-2 rounded-md bg-dc-rail text-white text-sm outline-none focus:ring-2 focus:ring-dc-blurple mb-4"
-            />
-            <label className="block text-xs font-semibold uppercase text-dc-muted mb-1.5">
-              招待メンバー（未選択なら接続中の全員）
-            </label>
-            <div className="max-h-36 overflow-y-auto space-y-1 mb-5">
-              {peers.length === 0 ? (
-                <div className="text-xs text-dc-muted">現在接続中の他PCはありません</div>
-              ) : (
-                peers.map((p) => {
-                  const checked = selectedMembers.includes(p.peer_id);
-                  return (
-                    <button
-                      key={p.peer_id}
-                      onClick={() =>
-                        setSelectedMembers((prev) =>
-                          checked
-                            ? prev.filter((id) => id !== p.peer_id)
-                            : [...prev, p.peer_id]
-                        )
-                      }
-                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded text-sm ${
-                        checked
-                          ? "bg-dc-blurple/25 text-white"
-                          : "bg-dc-sidebar text-dc-text hover:bg-dc-hover"
-                      }`}
-                    >
-                      <span>
-                        {p.display_name}{" "}
-                        <span className="text-xs text-dc-muted font-mono">#{p.short_id}</span>
-                      </span>
-                      {checked && <Check className="w-4 h-4 text-dc-blurple" />}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setShowGroupModal(false)}
-                className="px-4 py-2 rounded-md text-sm text-dc-muted hover:text-white"
-              >
-                キャンセル
-              </button>
-              <button
-                onClick={handleCreateGroup}
-                disabled={!newGroupName.trim()}
-                className="px-4 py-2 rounded-md text-sm font-medium bg-dc-blurple hover:bg-dc-blurpleHover disabled:opacity-40 text-white"
-              >
-                作成
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <GroupModal
+        open={groupModal.open}
+        group={groupModal.group}
+        onClose={() => setGroupModal({ open: false, group: null })}
+        peers={peers}
+        selfPeerId={selfPeerId}
+        knownNames={peerNames}
+        onCreate={handleCreateGroup}
+        onUpdate={handleUpdateGroup}
+        onLeave={handleLeaveGroup}
+      />
 
-      {/* Modal: Manual IP Connect */}
-      {showManualModal && (
-        <div className="fixed inset-0 bg-black/65 flex items-center justify-center z-50">
-          <div className="bg-dc-bg w-full max-w-sm rounded-xl shadow-2xl border border-white/10 p-5">
-            <h3 className="text-lg font-bold text-white mb-2">手動IP接続</h3>
-            <p className="text-xs text-dc-muted mb-3">
-              通常はWi-Fi Directで自動接続されます。UDPが遮断される環境やローカルテスト時のみ使用します。
-            </p>
-            <input
-              value={manualAddr}
-              onChange={(e) => setManualAddr(e.target.value)}
-              placeholder="192.168.137.1:45679"
-              className="w-full px-3 py-2 rounded-md bg-dc-rail text-white font-mono text-sm outline-none focus:ring-2 focus:ring-dc-blurple mb-4"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setShowManualModal(false)}
-                className="px-4 py-2 rounded-md text-sm text-dc-muted hover:text-white"
-              >
-                閉じる
-              </button>
-              <button
-                onClick={handleManualConnect}
-                className="px-4 py-2 rounded-md text-sm font-medium bg-dc-blurple hover:bg-dc-blurpleHover text-white"
-              >
-                接続
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <Modal
+        open={showManualModal}
+        onClose={() => setShowManualModal(false)}
+        title="手動IP接続"
+        description="通常はWi-Fi Directで自動接続されます。UDPが遮断される環境やローカルテスト時のみ使用します。"
+        widthClass="max-w-sm"
+        footer={
+          <>
+            <button
+              onClick={() => setShowManualModal(false)}
+              className="px-4 py-2 rounded-md text-sm text-dc-muted hover:text-white hover:underline"
+            >
+              閉じる
+            </button>
+            <button
+              onClick={handleManualConnect}
+              disabled={connectingManual}
+              className="px-4 py-2 rounded-md text-sm font-medium bg-dc-blurple hover:bg-dc-blurpleHover disabled:opacity-50 text-white inline-flex items-center gap-1.5 transition-colors"
+            >
+              {connectingManual && <Loader2 className="w-4 h-4 animate-spin" />}
+              接続
+            </button>
+          </>
+        }
+      >
+        <input
+          autoFocus
+          value={manualAddr}
+          onChange={(e) => setManualAddr(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") handleManualConnect();
+          }}
+          placeholder="192.168.137.1:45679"
+          className="w-full px-3 py-2 rounded-md bg-dc-rail text-white font-mono text-sm outline-none focus:ring-2 focus:ring-dc-blurple"
+        />
+      </Modal>
+
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }
+
+// ---------- Helpers & small components ----------
+
+function applyReaction(
+  prev: ReactionsMap,
+  messageId: string,
+  emoji: string,
+  peerId: string,
+  added: boolean
+): ReactionsMap {
+  const msgMap = { ...(prev[messageId] || {}) };
+  const set = new Set(msgMap[emoji] || []);
+  if (added) set.add(peerId);
+  else set.delete(peerId);
+  if (set.size === 0) delete msgMap[emoji];
+  else msgMap[emoji] = Array.from(set);
+  return { ...prev, [messageId]: msgMap };
+}
+
+function logTone(message: string): string {
+  if (/失敗|エラー|拒否|aborted|error/i.test(message)) return "text-[#f0787a]";
+  if (/成功|確立|起動|完了/.test(message)) return "text-[#7ee2a8]";
+  return "text-dc-text/90";
+}
+
+const UnreadBadge: React.FC<{ count?: number }> = ({ count }) =>
+  count ? (
+    <span
+      key={count}
+      className="bg-dc-red text-white text-[10px] font-bold min-w-[18px] h-[18px] px-1 rounded-full flex items-center justify-center animate-pop"
+    >
+      {count > 99 ? "99+" : count}
+    </span>
+  ) : null;
+
+const RailButton: React.FC<{
+  title: string;
+  onClick: () => void;
+  active?: boolean;
+  tone?: "green";
+  badge?: number;
+  children: React.ReactNode;
+}> = ({ title, onClick, active, tone, badge, children }) => (
+  <div className="relative group flex items-center">
+    <span
+      className={`absolute -left-3 w-1 rounded-r-full bg-white transition-all duration-200 ${
+        active ? "h-10" : "h-0 group-hover:h-5"
+      }`}
+    />
+    <button
+      onClick={onClick}
+      title={title}
+      aria-label={title}
+      className={`w-12 h-12 flex items-center justify-center transition-all duration-200 active:translate-y-px ${
+        active
+          ? "bg-dc-blurple text-white rounded-2xl shadow-lg"
+          : tone === "green"
+          ? "bg-dc-bg text-dc-green hover:bg-dc-green hover:text-white rounded-3xl hover:rounded-2xl"
+          : "bg-dc-bg text-dc-muted hover:bg-dc-blurple hover:text-white rounded-3xl hover:rounded-2xl"
+      }`}
+    >
+      {children}
+    </button>
+    {badge ? (
+      <span className="absolute -bottom-0.5 -right-0.5 pointer-events-none">
+        <UnreadBadge count={badge} />
+      </span>
+    ) : null}
+  </div>
+);
+
+const SectionHeader: React.FC<{
+  label: string;
+  action?: { title: string; onClick: () => void };
+}> = ({ label, action }) => (
+  <div className="flex items-center justify-between px-2 mb-1 text-[11px] font-semibold uppercase tracking-wider text-dc-muted">
+    <span>{label}</span>
+    {action && (
+      <button onClick={action.onClick} className="hover:text-white transition-colors" title={action.title}>
+        <Plus className="w-3.5 h-3.5" />
+      </button>
+    )}
+  </div>
+);
+
+const ChannelButton: React.FC<{
+  selected: boolean;
+  onClick: () => void;
+  icon: React.ReactNode;
+  label: string;
+  unread?: number;
+  onSettings?: () => void;
+}> = ({ selected, onClick, icon, label, unread, onSettings }) => (
+  <div
+    className={`group w-full flex items-center justify-between px-2 py-1.5 mt-0.5 rounded-md text-sm transition-colors cursor-pointer ${
+      selected ? "bg-dc-active text-white font-medium" : "text-dc-muted hover:bg-dc-hover hover:text-dc-text"
+    } ${(unread ?? 0) > 0 && !selected ? "text-white font-semibold" : ""}`}
+    onClick={onClick}
+    role="button"
+    tabIndex={0}
+    onKeyDown={(e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        onClick();
+      }
+    }}
+  >
+    <span className="flex items-center gap-2 truncate">
+      {icon}
+      <span className="truncate">{label}</span>
+    </span>
+    <span className="flex items-center gap-1 shrink-0">
+      {onSettings && (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            onSettings();
+          }}
+          className="opacity-0 group-hover:opacity-100 focus:opacity-100 text-dc-muted hover:text-white transition-opacity"
+          title="グループ設定"
+          aria-label="グループ設定"
+        >
+          <Settings className="w-3.5 h-3.5" />
+        </button>
+      )}
+      <UnreadBadge count={unread} />
+    </span>
+  </div>
+);
+
+const IconButton: React.FC<{
+  title: string;
+  onClick: () => void;
+  danger?: boolean;
+  children: React.ReactNode;
+}> = ({ title, onClick, danger, children }) => (
+  <button
+    onClick={onClick}
+    title={title}
+    aria-label={title}
+    className={`p-1.5 rounded hover:bg-dc-hover transition-colors ${
+      danger ? "text-dc-red" : "text-dc-muted hover:text-white"
+    }`}
+  >
+    {children}
+  </button>
+);
+
+const Avatar: React.FC<{
+  id: string;
+  name: string;
+  color?: string | null;
+  online?: boolean;
+  size?: string;
+  ringClass?: string;
+}> = ({ id, name, color, online, size = "w-8 h-8 text-xs", ringClass = "border-dc-sidebar" }) => (
+  <span className="relative shrink-0">
+    <span
+      className={`${size} rounded-full flex items-center justify-center font-bold text-white select-none`}
+      style={{ backgroundColor: avatarColor(id, color) }}
+    >
+      {initial(name)}
+    </span>
+    {online !== undefined && (
+      <span
+        className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 ${ringClass} transition-colors ${
+          online ? "bg-dc-green" : "bg-dc-muted"
+        }`}
+      />
+    )}
+  </span>
+);
+
+const DmCallButton: React.FC<{ inCall: boolean; disabled: boolean; onClick: () => void }> = ({
+  inCall,
+  disabled,
+  onClick,
+}) => (
+  <button
+    onClick={onClick}
+    disabled={disabled && !inCall}
+    title={inCall ? "通話を終了" : "1対1 音声通話を開始"}
+    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors disabled:opacity-40 ${
+      inCall ? "bg-dc-red text-white hover:bg-dc-red/90" : "bg-dc-green/20 hover:bg-dc-green text-dc-green hover:text-white"
+    }`}
+  >
+    {inCall ? <PhoneOff className="w-3.5 h-3.5" /> : <Phone className="w-3.5 h-3.5" />}
+    {inCall ? "通話終了" : "通話"}
+  </button>
+);
+
+const DaySeparator: React.FC<{ label: string }> = ({ label }) => (
+  <div className="flex items-center gap-3 my-4 select-none" role="separator">
+    <div className="flex-1 h-px bg-white/10" />
+    <span className="text-[11px] font-semibold text-dc-muted">{label}</span>
+    <div className="flex-1 h-px bg-white/10" />
+  </div>
+);
+
+const TypingDots: React.FC = () => (
+  <span className="inline-flex items-end gap-0.5 h-3">
+    {[0, 1, 2].map((i) => (
+      <span
+        key={i}
+        className="w-1 h-1 rounded-full bg-dc-text animate-typing-dot"
+        style={{ animationDelay: `${i * 0.15}s` }}
+      />
+    ))}
+  </span>
+);
+
+const FeedSkeleton: React.FC = () => (
+  <div className="space-y-5 pt-2" aria-busy="true">
+    {[0, 1, 2, 3, 4].map((i) => (
+      <div key={i} className="flex gap-3.5 px-2" style={{ opacity: 1 - i * 0.15 }}>
+        <div className="w-10 h-10 rounded-full skeleton animate-shimmer shrink-0" />
+        <div className="flex-1 space-y-2 pt-1">
+          <div className="h-3 w-32 rounded skeleton animate-shimmer" />
+          <div className="h-3 rounded skeleton animate-shimmer" style={{ width: `${60 + ((i * 17) % 35)}%` }} />
+        </div>
+      </div>
+    ))}
+  </div>
+);

@@ -5,8 +5,11 @@ use base64::Engine;
 use directcord_net::{
     NodeConfig, NodeEvent, P2pNode, PeerInfo, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT,
 };
-use directcord_protocol::{AttachmentMeta, ChatMessage, ChatScope, GroupInfo, PeerId};
-use directcord_storage::Storage;
+use directcord_protocol::{
+    sanitize_file_name, AttachmentMeta, ChatMessage, ChatScope, GroupInfo, PeerId,
+    MAX_ATTACHMENT_SIZE,
+};
+use directcord_storage::{Storage, StoredMessage};
 use directcord_wifidirect::{AutoConnectOutcome, DiscoveredRoom, WiFiDirectHost};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -119,6 +122,7 @@ struct MessageDto {
     content: String,
     reply_to: Option<String>,
     attachment: Option<AttachmentDto>,
+    edited_at_ms: Option<i64>,
 }
 
 impl From<ChatMessage> for MessageDto {
@@ -133,7 +137,16 @@ impl From<ChatMessage> for MessageDto {
             content: m.content,
             reply_to: m.reply_to.map(|u| u.to_string()),
             attachment: m.attachment.map(AttachmentDto::from),
+            edited_at_ms: None,
         }
+    }
+}
+
+impl From<StoredMessage> for MessageDto {
+    fn from(s: StoredMessage) -> Self {
+        let mut dto = MessageDto::from(s.message);
+        dto.edited_at_ms = s.edited_at_ms;
+        dto
     }
 }
 
@@ -189,6 +202,13 @@ enum AppEventDto {
     PeerDisconnected { peer_id: String },
     Message { message: MessageDto },
     GroupCreated { group: GroupDto },
+    GroupRemoved { group_id: String },
+    MessageEdited {
+        message_id: String,
+        content: String,
+        edited_at_ms: i64,
+    },
+    MessageDeleted { message_id: String },
     Typing {
         peer_id: String,
         display_name: String,
@@ -423,7 +443,7 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto
         .collect();
     let messages = state
         .storage
-        .load_recent_messages(400)
+        .load_recent_stored(1000)
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(MessageDto::from)
@@ -528,6 +548,10 @@ async fn send_file_base64(
     data_base64: String,
     reply_to: Option<String>,
 ) -> Result<MessageDto, String> {
+    // base64 inflates by 4/3; reject oversized payloads before decoding.
+    if data_base64.len() > MAX_ATTACHMENT_SIZE / 3 * 4 + 8 {
+        return Err("ファイルサイズ上限 (50MB) を超えています".into());
+    }
     let bytes = B64
         .decode(data_base64.as_bytes())
         .map_err(|e| format!("base64デコードエラー: {e}"))?;
@@ -598,15 +622,9 @@ async fn create_group(
     name: String,
     members: Vec<String>,
 ) -> Result<GroupDto, String> {
-    let mut peer_ids = Vec::new();
-    for m in members {
-        if let Ok(pid) = PeerId::from_hex(&m) {
-            peer_ids.push(pid);
-        }
-    }
     let group = state
         .node
-        .create_group(name, peer_ids)
+        .create_group(name, parse_peer_ids(members))
         .await
         .map_err(|e| e.to_string())?;
     let _ = state.storage.save_group(&group);
@@ -663,13 +681,173 @@ async fn send_voice_frame(
 }
 
 #[tauri::command]
-async fn set_display_name(state: State<'_, AppState>, name: String) -> Result<(), String> {
-    state.node.set_display_name(&name).await;
+async fn set_display_name(state: State<'_, AppState>, name: String) -> Result<String, String> {
+    let applied = state.node.set_display_name(name).await;
     state
         .storage
-        .update_display_name(&name)
+        .update_display_name(&applied)
+        .map_err(|e| e.to_string())?;
+    Ok(applied)
+}
+
+fn parse_uuid(s: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(s).map_err(|e| e.to_string())
+}
+
+/// Ensure the local node authored `message_id` before editing / deleting it.
+fn ensure_own_message(state: &AppState, message_id: Uuid) -> Result<(), String> {
+    match state.storage.message_sender(message_id).map_err(|e| e.to_string())? {
+        Some(sender) if sender == state.node.peer_id() => Ok(()),
+        Some(_) => Err("自分のメッセージのみ編集・削除できます".into()),
+        None => Err("メッセージが見つかりません".into()),
+    }
+}
+
+#[tauri::command]
+async fn edit_message(
+    state: State<'_, AppState>,
+    scope: ScopeDto,
+    message_id: String,
+    content: String,
+) -> Result<i64, String> {
+    let mid = parse_uuid(&message_id)?;
+    ensure_own_message(&state, mid)?;
+    let content = content.trim().to_string();
+    let edited_at = state
+        .node
+        .edit_message(scope.to_proto()?, mid, content.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .edit_message(mid, &content, edited_at)
+        .map_err(|e| e.to_string())?;
+    Ok(edited_at)
+}
+
+#[tauri::command]
+async fn delete_message(
+    state: State<'_, AppState>,
+    scope: ScopeDto,
+    message_id: String,
+) -> Result<(), String> {
+    let mid = parse_uuid(&message_id)?;
+    ensure_own_message(&state, mid)?;
+    state
+        .node
+        .delete_message(scope.to_proto()?, mid)
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .delete_message(mid)
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn parse_peer_ids(ids: Vec<String>) -> Vec<PeerId> {
+    ids.iter().filter_map(|m| PeerId::from_hex(m).ok()).collect()
+}
+
+#[tauri::command]
+async fn update_group(
+    state: State<'_, AppState>,
+    group_id: String,
+    name: Option<String>,
+    members: Option<Vec<String>>,
+) -> Result<GroupDto, String> {
+    let group = state
+        .node
+        .update_group(&group_id, name, members.map(parse_peer_ids))
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = state.storage.save_group(&group);
+    Ok(group.into())
+}
+
+#[tauri::command]
+async fn leave_group(state: State<'_, AppState>, group_id: String) -> Result<(), String> {
+    state
+        .node
+        .leave_group(&group_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = state.storage.delete_group(&group_id);
+    Ok(())
+}
+
+fn downloads_dir() -> PathBuf {
+    let base = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join("Downloads").join("DirectCord")
+}
+
+/// Copy a received attachment into `Downloads\DirectCord`, never overwriting existing files.
+#[tauri::command]
+async fn save_attachment(
+    state: State<'_, AppState>,
+    file_id: String,
+    file_name: String,
+) -> Result<String, String> {
+    let uuid = parse_uuid(&file_id)?;
+    let bytes = state
+        .storage
+        .load_attachment_bytes(uuid)
+        .map_err(|e| e.to_string())?;
+    let dir = downloads_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    let safe = sanitize_file_name(&file_name);
+    let (stem, ext) = match safe.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (safe.clone(), String::new()),
+    };
+    let mut path = dir.join(&safe);
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Open the DirectCord downloads folder in Explorer.
+#[tauri::command]
+async fn open_downloads_folder() -> Result<(), String> {
+    let dir = downloads_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    open_with_shell(dir.as_os_str())
+}
+
+/// Open an http(s) link from a chat message in the default browser.
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let valid = (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 2048
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '^' | '<' | '>'));
+    if !valid {
+        return Err("このリンクは開けません".into());
+    }
+    open_with_shell(std::ffi::OsStr::new(&url))
+}
+
+fn open_with_shell(target: &std::ffi::OsStr) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -758,7 +936,16 @@ fn main() {
             let logs_clone = logs.clone();
             let local_peer = node.peer_id();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
+                loop {
+                    let ev = match rx.recv().await {
+                        Ok(ev) => ev,
+                        // A burst (e.g. voice frames) overflowed the channel: skip, don't die.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!("UI event forwarder lagged; skipped {skipped} events");
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
                     match ev {
                         NodeEvent::PeerConnected(p) => {
                             let _ = app_handle.emit(
@@ -811,6 +998,50 @@ fn main() {
                                 "directcord://event",
                                 AppEventDto::GroupCreated { group: g.into() },
                             );
+                        }
+                        NodeEvent::GroupRemoved { group_id } => {
+                            let _ = storage_clone.delete_group(&group_id);
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::GroupRemoved { group_id },
+                            );
+                        }
+                        NodeEvent::MessageEdited {
+                            peer_id,
+                            message_id,
+                            content,
+                            edited_at_ms,
+                        } => {
+                            // Only the original author may edit a message.
+                            if storage_clone.message_sender(message_id).ok().flatten() != Some(peer_id) {
+                                continue;
+                            }
+                            if storage_clone
+                                .edit_message(message_id, &content, edited_at_ms)
+                                .unwrap_or(false)
+                            {
+                                let _ = app_handle.emit(
+                                    "directcord://event",
+                                    AppEventDto::MessageEdited {
+                                        message_id: message_id.to_string(),
+                                        content,
+                                        edited_at_ms,
+                                    },
+                                );
+                            }
+                        }
+                        NodeEvent::MessageDeleted { peer_id, message_id } => {
+                            if storage_clone.message_sender(message_id).ok().flatten() != Some(peer_id) {
+                                continue;
+                            }
+                            if storage_clone.delete_message(message_id).unwrap_or(false) {
+                                let _ = app_handle.emit(
+                                    "directcord://event",
+                                    AppEventDto::MessageDeleted {
+                                        message_id: message_id.to_string(),
+                                    },
+                                );
+                            }
                         }
                         NodeEvent::Typing {
                             peer_id,
@@ -913,7 +1144,14 @@ fn main() {
             send_voice_frame,
             set_display_name,
             clear_chat_history,
-            connect_manual_addr
+            connect_manual_addr,
+            edit_message,
+            delete_message,
+            update_group,
+            leave_group,
+            save_attachment,
+            open_downloads_folder,
+            open_external_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running DirectCord desktop application");

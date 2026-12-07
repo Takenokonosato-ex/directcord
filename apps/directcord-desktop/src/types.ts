@@ -34,6 +34,7 @@ export interface MessageDto {
   content: string;
   reply_to?: string | null;
   attachment?: AttachmentDto | null;
+  edited_at_ms?: number | null;
 }
 
 export interface WifiStatusDto {
@@ -75,6 +76,14 @@ export type AppEventDto =
   | { type: "peer_disconnected"; peer_id: string }
   | { type: "message"; message: MessageDto }
   | { type: "group_created"; group: GroupDto }
+  | { type: "group_removed"; group_id: string }
+  | {
+      type: "message_edited";
+      message_id: string;
+      content: string;
+      edited_at_ms: number;
+    }
+  | { type: "message_deleted"; message_id: string }
   | {
       type: "typing";
       peer_id: string;
@@ -117,6 +126,8 @@ export interface UserSettings {
   echoCancellation: boolean;
   noiseSuppression: boolean;
   outputVolume: number; // 0..200 (%)
+  reduceMotion: boolean;
+  enterToSend: boolean;
 }
 
 export const DEFAULT_SETTINGS: UserSettings = {
@@ -128,4 +139,15 @@ export const DEFAULT_SETTINGS: UserSettings = {
   echoCancellation: true,
   noiseSuppression: true,
   outputVolume: 100,
+  reduceMotion: false,
+  enterToSend: true,
 };
+
+export type ToastKind = "info" | "success" | "error";
+
+export interface ToastItem {
+  id: number;
+  kind: ToastKind;
+  text: string;
+  action?: { label: string; onClick: () => void };
+}

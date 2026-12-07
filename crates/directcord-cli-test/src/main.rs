@@ -202,7 +202,12 @@ async fn run_interactive(node: P2pNode, initial_connect: Option<SocketAddr>) -> 
 
     let mut rx = node.subscribe();
     let event_task = tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
+        loop {
+            let ev = match rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            };
             match ev {
                 NodeEvent::PeerConnected(p) => {
                     println!(
@@ -238,7 +243,6 @@ async fn run_interactive(node: P2pNode, initial_connect: Option<SocketAddr>) -> 
                         );
                     }
                 },
-                NodeEvent::Log(_) | NodeEvent::FileReceived { .. } | NodeEvent::ReactionReceived { .. } | NodeEvent::VoiceStateChanged { .. } | NodeEvent::VoiceAudioReceived { .. } => {}
                 NodeEvent::Typing {
                     display_name,
                     is_typing,
@@ -248,6 +252,7 @@ async fn run_interactive(node: P2pNode, initial_connect: Option<SocketAddr>) -> 
                         println!("\n... {display_name} が入力中 ...");
                     }
                 }
+                _ => {}
             }
         }
     });

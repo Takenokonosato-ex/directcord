@@ -86,6 +86,15 @@ export const SettingsModal: React.FC<Props> = ({
       .catch(() => {});
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const toggleMicTest = async () => {
@@ -117,7 +126,7 @@ export const SettingsModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-dc-bg flex">
+    <div className="fixed inset-0 z-50 bg-dc-bg flex animate-settings-in">
       {/* Left Navigation Sidebar */}
       <div className="w-60 bg-dc-sidebar flex flex-col py-8 px-4 border-r border-black/25">
         <div className="text-[11px] font-bold uppercase tracking-wider text-dc-muted px-2.5 mb-2">
@@ -402,6 +411,40 @@ export const SettingsModal: React.FC<Props> = ({
                   checked={settings.compactMode}
                   onChange={(e) =>
                     onUpdateSettings({ ...settings, compactMode: e.target.checked })
+                  }
+                  className="w-4 h-4 accent-dc-blurple"
+                />
+              </div>
+
+              <div className="flex items-center justify-between pt-3 border-t border-white/10">
+                <div>
+                  <div className="text-sm font-medium text-white">アニメーションを減らす</div>
+                  <div className="text-xs text-dc-muted">
+                    メッセージ表示・モーダル・トーストの動きを最小限にします
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.reduceMotion}
+                  onChange={(e) =>
+                    onUpdateSettings({ ...settings, reduceMotion: e.target.checked })
+                  }
+                  className="w-4 h-4 accent-dc-blurple"
+                />
+              </div>
+
+              <div className="flex items-center justify-between pt-3 border-t border-white/10">
+                <div>
+                  <div className="text-sm font-medium text-white">Enter で送信</div>
+                  <div className="text-xs text-dc-muted">
+                    オフにすると Ctrl+Enter で送信、Enter で改行します
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.enterToSend}
+                  onChange={(e) =>
+                    onUpdateSettings({ ...settings, enterToSend: e.target.checked })
                   }
                   className="w-4 h-4 accent-dc-blurple"
                 />

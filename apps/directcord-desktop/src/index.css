@@ -23,3 +23,37 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #111214;
 }
+
+/* Visible keyboard focus without noisy mouse focus rings */
+:focus-visible {
+  outline: 2px solid #5865f2;
+  outline-offset: 1px;
+}
+button:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.skeleton {
+  background: linear-gradient(90deg, #2b2d31 25%, #35373c 50%, #2b2d31 75%);
+  background-size: 200% 100%;
+}
+
+/* Honour both the OS setting and the in-app "reduce motion" toggle */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+.reduce-motion *,
+.reduce-motion *::before,
+.reduce-motion *::after {
+  animation-duration: 1ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 1ms !important;
+  scroll-behavior: auto !important;
+}
