@@ -34,10 +34,11 @@ export interface MessageDto {
   content: string;
   reply_to?: string | null;
   attachment?: AttachmentDto | null;
+  edited_at_ms?: number | null;
 }
 
 export interface WifiStatusDto {
-  state: "connecting" | "hosting" | "joined" | "error";
+  state: "connecting" | "hosting" | "joined" | "error" | "idle";
   ssid: string | null;
   detail: string;
 }
@@ -75,6 +76,14 @@ export type AppEventDto =
   | { type: "peer_disconnected"; peer_id: string }
   | { type: "message"; message: MessageDto }
   | { type: "group_created"; group: GroupDto }
+  | { type: "group_removed"; group_id: string }
+  | {
+      type: "message_edited";
+      message_id: string;
+      content: string;
+      edited_at_ms: number;
+    }
+  | { type: "message_deleted"; message_id: string }
   | {
       type: "typing";
       peer_id: string;
@@ -117,6 +126,12 @@ export interface UserSettings {
   echoCancellation: boolean;
   noiseSuppression: boolean;
   outputVolume: number; // 0..200 (%)
+  reduceMotion: boolean;
+  enterToSend: boolean;
+  /** Windows toast notifications: every message, only mentions/DMs, or none. */
+  notifyMode: "all" | "mentions" | "off";
+  /** Closing the window keeps DirectCord running in the task tray. */
+  closeToTray: boolean;
 }
 
 export const DEFAULT_SETTINGS: UserSettings = {
@@ -128,4 +143,31 @@ export const DEFAULT_SETTINGS: UserSettings = {
   echoCancellation: true,
   noiseSuppression: true,
   outputVolume: 100,
+  reduceMotion: false,
+  enterToSend: true,
+  notifyMode: "mentions",
+  closeToTray: true,
 };
+
+/** A file waiting in the composer (pasted, dropped or picked) until the message is sent. */
+export interface PendingAttachment {
+  key: string;
+  name: string;
+  size: number;
+  mime: string;
+  /** In-memory file (paste of image data, drag & drop, file picker). */
+  file?: File;
+  /** Path on disk (files copied in Explorer and pasted with Ctrl+V). */
+  path?: string;
+  /** Object/data URL for image previews. */
+  previewUrl?: string;
+}
+
+export type ToastKind = "info" | "success" | "error";
+
+export interface ToastItem {
+  id: number;
+  kind: ToastKind;
+  text: string;
+  action?: { label: string; onClick: () => void };
+}

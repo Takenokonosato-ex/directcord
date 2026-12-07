@@ -5,17 +5,27 @@ use base64::Engine;
 use directcord_net::{
     NodeConfig, NodeEvent, P2pNode, PeerInfo, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT,
 };
-use directcord_protocol::{AttachmentMeta, ChatMessage, ChatScope, GroupInfo, PeerId};
-use directcord_storage::Storage;
-use directcord_wifidirect::{AutoConnectOutcome, DiscoveredRoom, WiFiDirectHost};
+use directcord_protocol::{
+    sanitize_file_name, AttachmentMeta, ChatMessage, ChatScope, GroupInfo, PeerId,
+    MAX_ATTACHMENT_SIZE,
+};
+use directcord_storage::{Storage, StoredMessage};
+use directcord_wifidirect::DiscoveredRoom;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
 use uuid::Uuid;
+use wifi::WifiManager;
+
+mod clipboard;
+mod wifi;
 
 #[derive(Debug, Clone, Serialize)]
 struct PeerDto {
@@ -119,6 +129,7 @@ struct MessageDto {
     content: String,
     reply_to: Option<String>,
     attachment: Option<AttachmentDto>,
+    edited_at_ms: Option<i64>,
 }
 
 impl From<ChatMessage> for MessageDto {
@@ -133,7 +144,16 @@ impl From<ChatMessage> for MessageDto {
             content: m.content,
             reply_to: m.reply_to.map(|u| u.to_string()),
             attachment: m.attachment.map(AttachmentDto::from),
+            edited_at_ms: None,
         }
+    }
+}
+
+impl From<StoredMessage> for MessageDto {
+    fn from(s: StoredMessage) -> Self {
+        let mut dto = MessageDto::from(s.message);
+        dto.edited_at_ms = s.edited_at_ms;
+        dto
     }
 }
 
@@ -189,6 +209,13 @@ enum AppEventDto {
     PeerDisconnected { peer_id: String },
     Message { message: MessageDto },
     GroupCreated { group: GroupDto },
+    GroupRemoved { group_id: String },
+    MessageEdited {
+        message_id: String,
+        content: String,
+        edited_at_ms: i64,
+    },
+    MessageDeleted { message_id: String },
     Typing {
         peer_id: String,
         display_name: String,
@@ -217,9 +244,14 @@ enum AppEventDto {
 struct AppState {
     node: P2pNode,
     storage: Arc<Storage>,
-    wifi_host: Arc<Mutex<Option<WiFiDirectHost>>>,
+    wifi: WifiManager,
     wifi_status: Arc<Mutex<WifiStatusDto>>,
     logs: Arc<Mutex<Vec<LogEntryDto>>>,
+    /// Closing the window hides it to the tray instead of quitting.
+    close_to_tray: Arc<AtomicBool>,
+    /// Set when the user chose "quit" so the close handler lets the window go.
+    quitting: Arc<AtomicBool>,
+    tray_hint_shown: Arc<AtomicBool>,
 }
 
 fn now_ms() -> i64 {
@@ -269,142 +301,6 @@ fn update_wifi_status(
     let _ = app.emit("directcord://event", AppEventDto::WifiStatus { status });
 }
 
-fn spawn_gateway_retry(app: AppHandle, node: P2pNode, logs: Arc<Mutex<Vec<LogEntryDto>>>) {
-    tauri::async_runtime::spawn(async move {
-        let Ok(go_addr) = format!("192.168.137.1:{DEFAULT_QUIC_PORT}").parse::<SocketAddr>() else {
-            return;
-        };
-        for attempt in 1..=5 {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            if !node.list_peers().await.is_empty() {
-                return;
-            }
-            push_log(
-                &app,
-                &logs,
-                format!("ホスト既定IP ({go_addr}) へ接続試行 ({attempt}/5)..."),
-            );
-            match node.connect_peer(go_addr).await {
-                Ok(_) => {
-                    push_log(&app, &logs, format!("ホスト ({go_addr}) への直接接続に成功"));
-                    return;
-                }
-                Err(e) => {
-                    push_log(&app, &logs, format!("接続待機中 ({attempt}/5): {e}"));
-                }
-            }
-        }
-    });
-}
-
-fn spawn_auto_wifi_connect(
-    app: AppHandle,
-    node: P2pNode,
-    wifi_host: Arc<Mutex<Option<WiFiDirectHost>>>,
-    wifi_status: Arc<Mutex<WifiStatusDto>>,
-    logs: Arc<Mutex<Vec<LogEntryDto>>>,
-) {
-    let tag = node.peer_id().short();
-    tauri::async_runtime::spawn(async move {
-        {
-            let mut guard = wifi_host.lock().unwrap();
-            *guard = None;
-        }
-
-        push_log(&app, &logs, "Wi-Fi Direct 周囲のオープン空間をスキャン開始...");
-        update_wifi_status(
-            &app,
-            &wifi_status,
-            WifiStatusDto {
-                state: "connecting".into(),
-                ssid: None,
-                detail: "周囲のオープン空間をスキャン中...".into(),
-            },
-        );
-
-        let result = tokio::task::spawn_blocking(move || {
-            let rooms = directcord_wifidirect::scan_rooms()?;
-            if let Some(open_room) = rooms.iter().find(|r| r.is_open) {
-                directcord_wifidirect::connect_open_room(&open_room.ssid)?;
-                return Ok((
-                    rooms.len(),
-                    AutoConnectOutcome::Joined {
-                        ssid: open_room.ssid.clone(),
-                    },
-                ));
-            }
-            let host = WiFiDirectHost::start_open(&tag)?;
-            Ok::<_, anyhow::Error>((rooms.len(), AutoConnectOutcome::Hosting(host)))
-        })
-        .await;
-
-        match result {
-            Ok(Ok((found_count, AutoConnectOutcome::Hosting(host)))) => {
-                let ssid = host.info.ssid.clone();
-                let status_str = host.info.status.clone();
-                *wifi_host.lock().unwrap() = Some(host);
-                push_log(
-                    &app,
-                    &logs,
-                    format!(
-                        "周囲スキャン結果: {found_count}件 → 新規ホスト起動: {ssid} (Status: {status_str})"
-                    ),
-                );
-                update_wifi_status(
-                    &app,
-                    &wifi_status,
-                    WifiStatusDto {
-                        state: "hosting".into(),
-                        ssid: Some(ssid),
-                        detail: format!("オープン空間ホスト稼働中 ({status_str})"),
-                    },
-                );
-            }
-            Ok(Ok((found_count, AutoConnectOutcome::Joined { ssid }))) => {
-                push_log(
-                    &app,
-                    &logs,
-                    format!("周囲スキャン結果: {found_count}件 → 既存オープン空間 ({ssid}) へ自動接続"),
-                );
-                update_wifi_status(
-                    &app,
-                    &wifi_status,
-                    WifiStatusDto {
-                        state: "joined".into(),
-                        ssid: Some(ssid),
-                        detail: "オープン空間へ自動接続済み（パスワード不要）".into(),
-                    },
-                );
-                spawn_gateway_retry(app, node, logs);
-            }
-            Ok(Err(e)) => {
-                push_log(&app, &logs, format!("Wi-Fi Direct エラー: {e}"));
-                update_wifi_status(
-                    &app,
-                    &wifi_status,
-                    WifiStatusDto {
-                        state: "error".into(),
-                        ssid: None,
-                        detail: format!("Wi-Fi Direct 待機エラー: {e}"),
-                    },
-                );
-            }
-            Err(e) => {
-                push_log(&app, &logs, format!("内部タスクエラー: {e}"));
-                update_wifi_status(
-                    &app,
-                    &wifi_status,
-                    WifiStatusDto {
-                        state: "error".into(),
-                        ssid: None,
-                        detail: format!("内部タスクエラー: {e}"),
-                    },
-                );
-            }
-        }
-    });
-}
-
 #[tauri::command]
 async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto, String> {
     let peers = state
@@ -423,7 +319,7 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto
         .collect();
     let messages = state
         .storage
-        .load_recent_messages(400)
+        .load_recent_stored(1000)
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(MessageDto::from)
@@ -448,14 +344,26 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto
 
 #[tauri::command]
 async fn auto_connect_wifi(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    spawn_auto_wifi_connect(
+    wifi::spawn_auto_wifi_connect(
         app,
         state.node.clone(),
-        state.wifi_host.clone(),
+        state.wifi.clone(),
         state.wifi_status.clone(),
         state.logs.clone(),
     );
     Ok(())
+}
+
+/// Stop hosting / disconnect Wi-Fi Direct and put the PC back on its previous Wi-Fi.
+#[tauri::command]
+async fn disconnect_wifi_direct(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    wifi::disconnect(
+        app,
+        state.wifi.clone(),
+        state.wifi_status.clone(),
+        state.logs.clone(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -475,28 +383,15 @@ async fn join_open_room(
     state: State<'_, AppState>,
     ssid: String,
 ) -> Result<(), String> {
-    {
-        let mut guard = state.wifi_host.lock().unwrap();
-        *guard = None;
-    }
-    push_log(&app, &state.logs, format!("選択した空間 ({ssid}) へ接続中..."));
-    let ssid_clone = ssid.clone();
-    tokio::task::spawn_blocking(move || directcord_wifidirect::connect_open_room(&ssid_clone))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-
-    update_wifi_status(
-        &app,
-        &state.wifi_status,
-        WifiStatusDto {
-            state: "joined".into(),
-            ssid: Some(ssid),
-            detail: "オープン空間へ接続済み".into(),
-        },
-    );
-    spawn_gateway_retry(app, state.node.clone(), state.logs.clone());
-    Ok(())
+    wifi::join_room_manually(
+        app,
+        state.node.clone(),
+        state.wifi.clone(),
+        state.wifi_status.clone(),
+        state.logs.clone(),
+        ssid,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -528,9 +423,59 @@ async fn send_file_base64(
     data_base64: String,
     reply_to: Option<String>,
 ) -> Result<MessageDto, String> {
+    // base64 inflates by 4/3; reject oversized payloads before decoding.
+    if data_base64.len() > MAX_ATTACHMENT_SIZE / 3 * 4 + 8 {
+        return Err("ファイルサイズ上限 (50MB) を超えています".into());
+    }
     let bytes = B64
         .decode(data_base64.as_bytes())
         .map_err(|e| format!("base64デコードエラー: {e}"))?;
+    send_file_bytes(&app, &state, scope, file_name, mime_type, caption, bytes, reply_to).await
+}
+
+/// Send a file straight from disk (clipboard-pasted files from Explorer).
+#[tauri::command]
+async fn send_file_path(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: ScopeDto,
+    path: String,
+    caption: String,
+    reply_to: Option<String>,
+) -> Result<MessageDto, String> {
+    let path = PathBuf::from(path);
+    let meta = std::fs::metadata(&path).map_err(|e| format!("ファイルを開けません: {e}"))?;
+    if !meta.is_file() {
+        return Err("フォルダは送信できません".into());
+    }
+    if (meta.len() as usize) > MAX_ATTACHMENT_SIZE {
+        return Err("ファイルサイズ上限 (50MB) を超えています".into());
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let mime_type = guess_mime(&file_name).to_string();
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("ファイル読み込みエラー: {e}"))?;
+    send_file_bytes(&app, &state, scope, file_name, mime_type, caption, bytes, reply_to).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_file_bytes(
+    app: &AppHandle,
+    state: &AppState,
+    scope: ScopeDto,
+    file_name: String,
+    mime_type: String,
+    caption: String,
+    bytes: Vec<u8>,
+    reply_to: Option<String>,
+) -> Result<MessageDto, String> {
+    if bytes.len() > MAX_ATTACHMENT_SIZE {
+        return Err("ファイルサイズ上限 (50MB) を超えています".into());
+    }
     let proto_scope = scope.to_proto()?;
     let reply_uuid = reply_to.and_then(|s| Uuid::parse_str(&s).ok());
 
@@ -552,11 +497,171 @@ async fn send_file_base64(
     }
     let _ = state.storage.save_message(&msg, state.node.peer_id());
     push_log(
-        &app,
+        app,
         &state.logs,
         format!("ファイル送信完了: {file_name} ({} KB)", bytes.len() / 1024),
     );
     Ok(msg.into())
+}
+
+fn guess_mime(file_name: &str) -> &'static str {
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" | "jfif" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "txt" | "log" | "md" | "csv" => "text/plain",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LocalFileDto {
+    path: String,
+    name: String,
+    size: u64,
+    mime_type: String,
+}
+
+/// Files currently on the clipboard (copied in Explorer with Ctrl+C).
+#[tauri::command]
+async fn read_clipboard_files() -> Result<Vec<LocalFileDto>, String> {
+    let paths = tokio::task::spawn_blocking(clipboard::read_file_paths)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(paths
+        .into_iter()
+        .filter_map(|p| {
+            let meta = std::fs::metadata(&p).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let name = p.file_name()?.to_string_lossy().into_owned();
+            Some(LocalFileDto {
+                mime_type: guess_mime(&name).to_string(),
+                path: p.to_string_lossy().into_owned(),
+                name,
+                size: meta.len(),
+            })
+        })
+        .collect())
+}
+
+/// Read a local file for an in-app preview (images pasted from Explorer).
+#[tauri::command]
+async fn read_local_file_base64(path: String) -> Result<String, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > 20 * 1024 * 1024 {
+        return Err("プレビューするには大きすぎます".into());
+    }
+    let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+    Ok(B64.encode(bytes))
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn notify_desktop(app: &AppHandle, title: &str, body: &str) {
+    let _ = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show();
+}
+
+/// Show a Windows toast notification and flash the taskbar button.
+#[tauri::command]
+async fn notify(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    let title: String = title.chars().take(80).collect();
+    let body: String = body.chars().take(240).collect();
+    notify_desktop(&app, &title, &body);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_close_to_tray(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state.close_to_tray.store(enabled, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Reflect the unread count in the tray tooltip.
+#[tauri::command]
+async fn set_unread_count(app: AppHandle, count: u32) -> Result<(), String> {
+    if let Some(tray) = app.tray_by_id("main") {
+        let tip = if count > 0 {
+            format!("DirectCord — 未読 {count} 件")
+        } else {
+            "DirectCord".to_string()
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.quitting.store(true, Ordering::SeqCst);
+    app.exit(0);
+    Ok(())
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "DirectCord を開く", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("main")
+        .tooltip("DirectCord")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main_window(app),
+            "quit" => {
+                app.state::<AppState>().quitting.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -598,15 +703,9 @@ async fn create_group(
     name: String,
     members: Vec<String>,
 ) -> Result<GroupDto, String> {
-    let mut peer_ids = Vec::new();
-    for m in members {
-        if let Ok(pid) = PeerId::from_hex(&m) {
-            peer_ids.push(pid);
-        }
-    }
     let group = state
         .node
-        .create_group(name, peer_ids)
+        .create_group(name, parse_peer_ids(members))
         .await
         .map_err(|e| e.to_string())?;
     let _ = state.storage.save_group(&group);
@@ -663,13 +762,173 @@ async fn send_voice_frame(
 }
 
 #[tauri::command]
-async fn set_display_name(state: State<'_, AppState>, name: String) -> Result<(), String> {
-    state.node.set_display_name(&name).await;
+async fn set_display_name(state: State<'_, AppState>, name: String) -> Result<String, String> {
+    let applied = state.node.set_display_name(name).await;
     state
         .storage
-        .update_display_name(&name)
+        .update_display_name(&applied)
+        .map_err(|e| e.to_string())?;
+    Ok(applied)
+}
+
+fn parse_uuid(s: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(s).map_err(|e| e.to_string())
+}
+
+/// Ensure the local node authored `message_id` before editing / deleting it.
+fn ensure_own_message(state: &AppState, message_id: Uuid) -> Result<(), String> {
+    match state.storage.message_sender(message_id).map_err(|e| e.to_string())? {
+        Some(sender) if sender == state.node.peer_id() => Ok(()),
+        Some(_) => Err("自分のメッセージのみ編集・削除できます".into()),
+        None => Err("メッセージが見つかりません".into()),
+    }
+}
+
+#[tauri::command]
+async fn edit_message(
+    state: State<'_, AppState>,
+    scope: ScopeDto,
+    message_id: String,
+    content: String,
+) -> Result<i64, String> {
+    let mid = parse_uuid(&message_id)?;
+    ensure_own_message(&state, mid)?;
+    let content = content.trim().to_string();
+    let edited_at = state
+        .node
+        .edit_message(scope.to_proto()?, mid, content.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .edit_message(mid, &content, edited_at)
+        .map_err(|e| e.to_string())?;
+    Ok(edited_at)
+}
+
+#[tauri::command]
+async fn delete_message(
+    state: State<'_, AppState>,
+    scope: ScopeDto,
+    message_id: String,
+) -> Result<(), String> {
+    let mid = parse_uuid(&message_id)?;
+    ensure_own_message(&state, mid)?;
+    state
+        .node
+        .delete_message(scope.to_proto()?, mid)
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .delete_message(mid)
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn parse_peer_ids(ids: Vec<String>) -> Vec<PeerId> {
+    ids.iter().filter_map(|m| PeerId::from_hex(m).ok()).collect()
+}
+
+#[tauri::command]
+async fn update_group(
+    state: State<'_, AppState>,
+    group_id: String,
+    name: Option<String>,
+    members: Option<Vec<String>>,
+) -> Result<GroupDto, String> {
+    let group = state
+        .node
+        .update_group(&group_id, name, members.map(parse_peer_ids))
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = state.storage.save_group(&group);
+    Ok(group.into())
+}
+
+#[tauri::command]
+async fn leave_group(state: State<'_, AppState>, group_id: String) -> Result<(), String> {
+    state
+        .node
+        .leave_group(&group_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = state.storage.delete_group(&group_id);
+    Ok(())
+}
+
+fn downloads_dir() -> PathBuf {
+    let base = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join("Downloads").join("DirectCord")
+}
+
+/// Copy a received attachment into `Downloads\DirectCord`, never overwriting existing files.
+#[tauri::command]
+async fn save_attachment(
+    state: State<'_, AppState>,
+    file_id: String,
+    file_name: String,
+) -> Result<String, String> {
+    let uuid = parse_uuid(&file_id)?;
+    let bytes = state
+        .storage
+        .load_attachment_bytes(uuid)
+        .map_err(|e| e.to_string())?;
+    let dir = downloads_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    let safe = sanitize_file_name(&file_name);
+    let (stem, ext) = match safe.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (safe.clone(), String::new()),
+    };
+    let mut path = dir.join(&safe);
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Open the DirectCord downloads folder in Explorer.
+#[tauri::command]
+async fn open_downloads_folder() -> Result<(), String> {
+    let dir = downloads_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    open_with_shell(dir.as_os_str())
+}
+
+/// Open an http(s) link from a chat message in the default browser.
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let valid = (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 2048
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '^' | '<' | '>'));
+    if !valid {
+        return Err("このリンクは開けません".into());
+    }
+    open_with_shell(std::ffi::OsStr::new(&url))
+}
+
+fn open_with_shell(target: &std::ffi::OsStr) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -697,7 +956,12 @@ fn main() {
         )
         .init();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        // Must be the first plugin: a second launch just brings the running window back.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let storage = Arc::new(Storage::open(db_path())?);
             let (identity, display_name) = storage.load_or_create_profile(&default_username())?;
@@ -745,7 +1009,7 @@ fn main() {
                 );
             }
 
-            let wifi_host = Arc::new(Mutex::new(None));
+            let wifi = WifiManager::default();
             let wifi_status = Arc::new(Mutex::new(WifiStatusDto {
                 state: "connecting".into(),
                 ssid: None,
@@ -758,7 +1022,16 @@ fn main() {
             let logs_clone = logs.clone();
             let local_peer = node.peer_id();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
+                loop {
+                    let ev = match rx.recv().await {
+                        Ok(ev) => ev,
+                        // A burst (e.g. voice frames) overflowed the channel: skip, don't die.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!("UI event forwarder lagged; skipped {skipped} events");
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
                     match ev {
                         NodeEvent::PeerConnected(p) => {
                             let _ = app_handle.emit(
@@ -811,6 +1084,50 @@ fn main() {
                                 "directcord://event",
                                 AppEventDto::GroupCreated { group: g.into() },
                             );
+                        }
+                        NodeEvent::GroupRemoved { group_id } => {
+                            let _ = storage_clone.delete_group(&group_id);
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::GroupRemoved { group_id },
+                            );
+                        }
+                        NodeEvent::MessageEdited {
+                            peer_id,
+                            message_id,
+                            content,
+                            edited_at_ms,
+                        } => {
+                            // Only the original author may edit a message.
+                            if storage_clone.message_sender(message_id).ok().flatten() != Some(peer_id) {
+                                continue;
+                            }
+                            if storage_clone
+                                .edit_message(message_id, &content, edited_at_ms)
+                                .unwrap_or(false)
+                            {
+                                let _ = app_handle.emit(
+                                    "directcord://event",
+                                    AppEventDto::MessageEdited {
+                                        message_id: message_id.to_string(),
+                                        content,
+                                        edited_at_ms,
+                                    },
+                                );
+                            }
+                        }
+                        NodeEvent::MessageDeleted { peer_id, message_id } => {
+                            if storage_clone.message_sender(message_id).ok().flatten() != Some(peer_id) {
+                                continue;
+                            }
+                            if storage_clone.delete_message(message_id).unwrap_or(false) {
+                                let _ = app_handle.emit(
+                                    "directcord://event",
+                                    AppEventDto::MessageDeleted {
+                                        message_id: message_id.to_string(),
+                                    },
+                                );
+                            }
                         }
                         NodeEvent::Typing {
                             peer_id,
@@ -880,22 +1197,58 @@ fn main() {
                 }
             });
 
-            spawn_auto_wifi_connect(
-                app.handle().clone(),
-                node.clone(),
-                wifi_host.clone(),
-                wifi_status.clone(),
-                logs.clone(),
-            );
+            if let Err(e) = build_tray(app) {
+                push_log(app.handle(), &logs, format!("タスクトレイの初期化に失敗: {e}"));
+            }
+
+            // Recover from a previous run that was killed while joined to a legacy AP,
+            // then start the zero-config connection.
+            {
+                let app_handle = app.handle().clone();
+                let node = node.clone();
+                let wifi = wifi.clone();
+                let wifi_status = wifi_status.clone();
+                let logs = logs.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(Some(msg)) =
+                        tokio::task::spawn_blocking(wifi::recover_previous_session).await
+                    {
+                        push_log(&app_handle, &logs, msg);
+                    }
+                    wifi::spawn_auto_wifi_connect(app_handle, node, wifi, wifi_status, logs);
+                });
+            }
 
             app.manage(AppState {
                 node,
                 storage,
-                wifi_host,
+                wifi,
                 wifi_status,
                 logs,
+                close_to_tray: Arc::new(AtomicBool::new(true)),
+                quitting: Arc::new(AtomicBool::new(false)),
+                tray_hint_shown: Arc::new(AtomicBool::new(false)),
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let state = app.state::<AppState>();
+                if state.close_to_tray.load(Ordering::SeqCst)
+                    && !state.quitting.load(Ordering::SeqCst)
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    if !state.tray_hint_shown.swap(true, Ordering::SeqCst) {
+                        notify_desktop(
+                            app,
+                            "DirectCord はタスクトレイで動作中です",
+                            "メッセージの受信を続けます。終了するにはトレイアイコンを右クリック →「終了」",
+                        );
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
@@ -913,8 +1266,33 @@ fn main() {
             send_voice_frame,
             set_display_name,
             clear_chat_history,
-            connect_manual_addr
+            connect_manual_addr,
+            edit_message,
+            delete_message,
+            update_group,
+            leave_group,
+            save_attachment,
+            open_downloads_folder,
+            open_external_url,
+            disconnect_wifi_direct,
+            send_file_path,
+            read_clipboard_files,
+            read_local_file_base64,
+            notify,
+            set_close_to_tray,
+            set_unread_count,
+            quit_app
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DirectCord desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building DirectCord desktop application");
+
+    app.run(|app, event| {
+        if let RunEvent::Exit = event {
+            // Leave Wi-Fi Direct cleanly so the PC is back on its normal Wi-Fi after quitting.
+            if let Some(state) = app.try_state::<AppState>() {
+                let _ = state.wifi.teardown();
+                state.node.shutdown();
+            }
+        }
+    });
 }

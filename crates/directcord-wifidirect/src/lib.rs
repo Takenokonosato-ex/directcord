@@ -1,12 +1,19 @@
 use anyhow::Result;
 use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 pub const SSID_PREFIX: &str = "DIRECT-DC-";
 /// Prefix used for passwordless, auto-discoverable open DirectCord spaces.
 pub const OPEN_SSID_PREFIX: &str = "DIRECT-DC-OPEN-";
 /// App-internal WPA2 passphrase required by Windows Wi-Fi Direct Legacy AP so users never enter passwords.
 pub const OPEN_PASSPHRASE: &str = "DirectCord-OpenMesh-2026";
+/// Vendor-specific information element that marks a Wi-Fi Direct advertisement as a DirectCord host.
+pub const DC_IE_OUI: [u8; 3] = [0xD1, 0xC0, 0x4D];
+pub const DC_IE_OUI_TYPE: u8 = 0x01;
+pub const DC_IE_VALUE: &[u8] = b"DirectCord";
 
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
@@ -68,6 +75,8 @@ pub struct WiFiDirectHost {
     publisher: windows::Devices::WiFiDirect::WiFiDirectAdvertisementPublisher,
     #[cfg(target_os = "windows")]
     _listener: windows::Devices::WiFiDirect::WiFiDirectConnectionListener,
+    /// Signals the per-client P2P session threads to release their `WiFiDirectDevice`.
+    stop: Arc<AtomicBool>,
 }
 
 impl WiFiDirectHost {
@@ -88,16 +97,39 @@ impl WiFiDirectHost {
         #[cfg(target_os = "windows")]
         {
             use anyhow::Context;
-            use std::time::Duration;
             use windows::core::HSTRING;
             use windows::Devices::WiFiDirect::{
                 WiFiDirectAdvertisementListenStateDiscoverability,
                 WiFiDirectAdvertisementPublisher, WiFiDirectAdvertisementPublisherStatus,
-                WiFiDirectConnectionListener,
+                WiFiDirectConnectionListener, WiFiDirectConnectionRequestedEventArgs,
             };
+            use windows::Foundation::TypedEventHandler;
 
+            let stop = Arc::new(AtomicBool::new(false));
             let listener = WiFiDirectConnectionListener::new()
                 .context("failed to create WiFiDirectConnectionListener")?;
+            // Accept Wi-Fi Direct (P2P) clients. They connect through a virtual P2P adapter,
+            // so their normal Wi-Fi connection stays up (unlike joining the legacy AP).
+            {
+                let stop = stop.clone();
+                listener.ConnectionRequested(&TypedEventHandler::<
+                    WiFiDirectConnectionListener,
+                    WiFiDirectConnectionRequestedEventArgs,
+                >::new(move |_, args| {
+                    if let Some(args) = args {
+                        let request = args.GetConnectionRequest()?;
+                        let id = request.DeviceInformation()?.Id()?;
+                        let stop = stop.clone();
+                        std::thread::spawn(move || {
+                            if let Err(err) = p2p::serve_client(id, stop) {
+                                tracing::warn!(%err, "Wi-Fi Direct P2P client session failed");
+                            }
+                        });
+                    }
+                    Ok(())
+                }))
+                .context("failed to register Wi-Fi Direct connection handler")?;
+            }
 
             let publisher = WiFiDirectAdvertisementPublisher::new()
                 .context("failed to create WiFiDirectAdvertisementPublisher")?;
@@ -110,6 +142,10 @@ impl WiFiDirectHost {
             )?;
 
             let legacy = advertisement.LegacySettings()?;
+            if let Err(err) = p2p::attach_marker_ie(&advertisement) {
+                tracing::warn!(%err, "failed to attach DirectCord information element");
+            }
+
             legacy.SetIsEnabled(true)?;
             legacy.SetSsid(&HSTRING::from(&ssid))?;
             let credential = legacy.Passphrase()?;
@@ -148,6 +184,7 @@ impl WiFiDirectHost {
                 },
                 publisher,
                 _listener: listener,
+                stop,
             })
         }
 
@@ -161,6 +198,7 @@ impl WiFiDirectHost {
     }
 
     pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
         #[cfg(target_os = "windows")]
         {
             let _ = self.publisher.Stop();
@@ -171,6 +209,377 @@ impl WiFiDirectHost {
 impl Drop for WiFiDirectHost {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// An established Wi-Fi Direct (P2P) link to a DirectCord host.
+///
+/// The link uses a separate virtual Wi-Fi Direct adapter, so the PC's normal Wi-Fi stays
+/// connected. Dropping it releases the connection.
+pub struct P2pLink {
+    pub peer_name: String,
+    pub remote_ip: String,
+    stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+}
+
+impl P2pLink {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for P2pLink {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Find a nearby DirectCord host advertising over Wi-Fi Direct and connect to it as a P2P client.
+/// Unlike [`connect_room`], this does not disconnect the PC from its current Wi-Fi network.
+pub fn connect_p2p_host(timeout: Duration) -> Result<P2pLink> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::mpsc;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<std::result::Result<(String, String), String>>();
+        {
+            let stop = stop.clone();
+            let alive = alive.clone();
+            std::thread::spawn(move || {
+                p2p::run_client(tx, stop, alive);
+            });
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(Ok((peer_name, remote_ip))) => Ok(P2pLink {
+                peer_name,
+                remote_ip,
+                stop,
+                alive,
+            }),
+            Ok(Err(err)) => {
+                stop.store(true, Ordering::SeqCst);
+                anyhow::bail!("{err}")
+            }
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                anyhow::bail!("Wi-Fi Direct P2P connection timed out")
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = timeout;
+        anyhow::bail!("Wi-Fi Direct P2P is only supported on Windows")
+    }
+}
+
+/// Name of the Wi-Fi profile the PC is currently connected to (station adapter), if any.
+pub fn current_wifi_profile() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        current_wifi_profile_win32()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Whether a profile/SSID belongs to a DirectCord (or any Wi-Fi Direct) network.
+pub fn is_direct_profile(name: &str) -> bool {
+    name.starts_with("DIRECT-")
+}
+
+/// Reconnect the PC to a previously used Wi-Fi profile (after leaving a legacy DirectCord AP).
+pub fn restore_wifi(profile: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use anyhow::Context;
+
+        if current_wifi_profile().as_deref() == Some(profile) {
+            return Ok(());
+        }
+        let output = netsh_command()
+            .args(["wlan", "connect", &format!("name={profile}")])
+            .output()
+            .context("failed to run `netsh wlan connect`")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "netsh connect failed: {}",
+                String::from_utf8_lossy(&output.stdout).trim()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = profile;
+        Ok(())
+    }
+}
+
+/// Remove the temporary WLAN profile that [`connect_room`] created, so Windows never
+/// auto-connects to a DirectCord AP instead of the user's normal network.
+pub fn forget_room_profile(ssid: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        if !is_direct_profile(ssid) {
+            return;
+        }
+        let _ = netsh_command()
+            .args(["wlan", "delete", "profile", &format!("name={ssid}")])
+            .output();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = ssid;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn current_wifi_profile_win32() -> Option<String> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::WiFi::{
+        wlan_interface_state_connected, wlan_intf_opcode_current_connection, WlanCloseHandle,
+        WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
+        WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
+    };
+
+    unsafe {
+        let mut negotiated_version: u32 = 0;
+        let mut handle = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut negotiated_version, &mut handle) != 0 {
+            return None;
+        }
+        let mut found = None;
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
+            let count = (*list_ptr).dwNumberOfItems as usize;
+            let infos = std::slice::from_raw_parts((*list_ptr).InterfaceInfo.as_ptr(), count);
+            for info in infos {
+                if info.isState != wlan_interface_state_connected {
+                    continue;
+                }
+                let mut size: u32 = 0;
+                let mut data: *mut c_void = std::ptr::null_mut();
+                if WlanQueryInterface(
+                    handle,
+                    &info.InterfaceGuid,
+                    wlan_intf_opcode_current_connection,
+                    None,
+                    &mut size,
+                    &mut data,
+                    None,
+                ) == 0
+                    && !data.is_null()
+                {
+                    let attrs = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+                    let raw = &attrs.strProfileName;
+                    let len = raw.iter().position(|c| *c == 0).unwrap_or(raw.len());
+                    let name = String::from_utf16_lossy(&raw[..len]);
+                    WlanFreeMemory(data as *const c_void);
+                    if !name.is_empty() {
+                        found = Some(name);
+                        break;
+                    }
+                }
+            }
+            WlanFreeMemory(list_ptr as *const c_void);
+        }
+        let _ = WlanCloseHandle(handle, None);
+        found
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod p2p {
+    use super::*;
+    use std::sync::mpsc::Sender;
+    use windows::core::{Interface, HSTRING};
+    use windows::Devices::Enumeration::{
+        DeviceInformation, DeviceInformationCustomPairing, DeviceInformationPairing,
+        DevicePairingKinds, DevicePairingProtectionLevel, DevicePairingRequestedEventArgs,
+        DevicePairingResultStatus, IDevicePairingSettings,
+    };
+    use windows::Devices::WiFiDirect::{
+        WiFiDirectAdvertisement, WiFiDirectConnectionParameters, WiFiDirectConnectionStatus,
+        WiFiDirectDevice, WiFiDirectDeviceSelectorType, WiFiDirectInformationElement,
+    };
+    use windows::Foundation::Collections::IIterable;
+    use windows::Foundation::TypedEventHandler;
+    use windows::Security::Cryptography::CryptographicBuffer;
+
+    const IE_PROPERTY: &str = "System.Devices.WiFiDirect.InformationElements";
+
+    fn marker_ie() -> windows::core::Result<WiFiDirectInformationElement> {
+        let ie = WiFiDirectInformationElement::new()?;
+        ie.SetOui(&CryptographicBuffer::CreateFromByteArray(&DC_IE_OUI)?)?;
+        ie.SetOuiType(DC_IE_OUI_TYPE)?;
+        ie.SetValue(&CryptographicBuffer::CreateFromByteArray(DC_IE_VALUE)?)?;
+        Ok(ie)
+    }
+
+    pub(super) fn attach_marker_ie(adv: &WiFiDirectAdvertisement) -> windows::core::Result<()> {
+        let ie = marker_ie()?;
+        match adv.InformationElements() {
+            Ok(list) => list.Append(&ie),
+            Err(_) => {
+                // No list yet: build one from a raw vendor-specific IE (0xDD).
+                let mut raw = vec![0xDD, (DC_IE_OUI.len() + 1 + DC_IE_VALUE.len()) as u8];
+                raw.extend_from_slice(&DC_IE_OUI);
+                raw.push(DC_IE_OUI_TYPE);
+                raw.extend_from_slice(DC_IE_VALUE);
+                let list = WiFiDirectInformationElement::CreateFromBuffer(
+                    &CryptographicBuffer::CreateFromByteArray(&raw)?,
+                )?;
+                adv.SetInformationElements(&list)
+            }
+        }
+    }
+
+    fn has_marker_ie(info: &DeviceInformation) -> bool {
+        let Ok(list) = WiFiDirectInformationElement::CreateFromDeviceInformation(info) else {
+            return false;
+        };
+        let Ok(oui) = CryptographicBuffer::CreateFromByteArray(&DC_IE_OUI) else {
+            return false;
+        };
+        let size = list.Size().unwrap_or(0);
+        (0..size).any(|i| {
+            list.GetAt(i)
+                .ok()
+                .and_then(|ie| {
+                    let oui_ok = CryptographicBuffer::Compare(&ie.Oui().ok()?, &oui).ok()?;
+                    Some(oui_ok && ie.OuiType().ok()? == DC_IE_OUI_TYPE)
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    fn connection_params(group_owner_intent: i16) -> windows::core::Result<WiFiDirectConnectionParameters> {
+        let params = WiFiDirectConnectionParameters::new()?;
+        params.SetGroupOwnerIntent(group_owner_intent)?;
+        Ok(params)
+    }
+
+    /// Pair (once) with a Wi-Fi Direct device without any user prompt (ConfirmOnly + auto-accept).
+    fn ensure_paired(
+        pairing: &DeviceInformationPairing,
+        params: &WiFiDirectConnectionParameters,
+    ) -> windows::core::Result<bool> {
+        if pairing.IsPaired()? {
+            return Ok(true);
+        }
+        let custom = pairing.Custom()?;
+        let token = custom.PairingRequested(&TypedEventHandler::<
+            DeviceInformationCustomPairing,
+            DevicePairingRequestedEventArgs,
+        >::new(|_, args| {
+            if let Some(args) = args {
+                args.Accept()?;
+            }
+            Ok(())
+        }))?;
+        let settings: IDevicePairingSettings = params.cast()?;
+        let result = custom
+            .PairWithProtectionLevelAndSettingsAsync(
+                DevicePairingKinds::ConfirmOnly,
+                DevicePairingProtectionLevel::Default,
+                &settings,
+            )
+            .and_then(|op| op.get());
+        let _ = custom.RemovePairingRequested(token);
+        let status = result?.Status()?;
+        Ok(status == DevicePairingResultStatus::Paired
+            || status == DevicePairingResultStatus::AlreadyPaired)
+    }
+
+    fn hold_until_disconnected(device: &WiFiDirectDevice, stop: &AtomicBool) {
+        while !stop.load(Ordering::SeqCst) {
+            match device.ConnectionStatus() {
+                Ok(WiFiDirectConnectionStatus::Disconnected) | Err(_) => break,
+                _ => std::thread::sleep(Duration::from_millis(800)),
+            }
+        }
+        let _ = device.Close();
+    }
+
+    /// Host side: complete the connection of a P2P client that knocked on our listener.
+    pub(super) fn serve_client(id: HSTRING, stop: Arc<AtomicBool>) -> Result<()> {
+        let info = DeviceInformation::CreateFromIdAsync(&id)?.get()?;
+        let params = connection_params(15)?;
+        if let Ok(pairing) = info.Pairing() {
+            if !ensure_paired(&pairing, &params).unwrap_or(false) {
+                tracing::warn!("Wi-Fi Direct pairing with incoming client was not confirmed");
+            }
+        }
+        let device = WiFiDirectDevice::FromIdAsync2(&id, &params)?.get()?;
+        tracing::info!(device = %info.Name().unwrap_or_default(), "Wi-Fi Direct P2P client connected");
+        hold_until_disconnected(&device, &stop);
+        Ok(())
+    }
+
+    fn connect_once() -> Result<(WiFiDirectDevice, String, String)> {
+        let selector = WiFiDirectDevice::GetDeviceSelector2(
+            WiFiDirectDeviceSelectorType::AssociationEndpoint,
+        )?;
+        let props: IIterable<HSTRING> = vec![HSTRING::from(IE_PROPERTY)].try_into()?;
+        let devices =
+            DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&selector, &props)?
+                .get()?;
+        let mut last_err = anyhow::anyhow!("no DirectCord host found over Wi-Fi Direct");
+        for i in 0..devices.Size()? {
+            let info = devices.GetAt(i)?;
+            if !has_marker_ie(&info) {
+                continue;
+            }
+            let name = info.Name().map(|n| n.to_string()).unwrap_or_default();
+            let attempt = (|| -> Result<(WiFiDirectDevice, String)> {
+                let params = connection_params(0)?;
+                if !ensure_paired(&info.Pairing()?, &params)? {
+                    anyhow::bail!("pairing with {name} was rejected");
+                }
+                let device = WiFiDirectDevice::FromIdAsync2(&info.Id()?, &params)?.get()?;
+                let pairs = device.GetConnectionEndpointPairs()?;
+                if pairs.Size()? == 0 {
+                    anyhow::bail!("no IP endpoint for {name}");
+                }
+                let ip = pairs.GetAt(0)?.RemoteHostName()?.DisplayName()?.to_string();
+                Ok((device, ip))
+            })();
+            match attempt {
+                Ok((device, ip)) => return Ok((device, name, ip)),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Client side worker thread: discover, pair, connect, then keep the link alive.
+    pub(super) fn run_client(
+        tx: Sender<std::result::Result<(String, String), String>>,
+        stop: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
+    ) {
+        match connect_once() {
+            Ok((device, name, ip)) => {
+                alive.store(true, Ordering::SeqCst);
+                if tx.send(Ok((name, ip))).is_err() {
+                    // The caller gave up (timeout); release the link.
+                    stop.store(true, Ordering::SeqCst);
+                }
+                hold_until_disconnected(&device, &stop);
+                alive.store(false, Ordering::SeqCst);
+            }
+            Err(err) => {
+                let _ = tx.send(Err(format!("{err:#}")));
+            }
+        }
     }
 }
 
@@ -232,11 +641,10 @@ pub fn scan_rooms() -> Result<Vec<DiscoveredRoom>> {
     #[cfg(target_os = "windows")]
     {
         use anyhow::Context;
-        use std::process::Command;
 
         trigger_active_wlan_scan();
 
-        let output = Command::new("netsh")
+        let output = netsh_command()
             .args(["wlan", "show", "networks"])
             .output()
             .context("failed to execute `netsh wlan show networks`")?;
@@ -256,11 +664,10 @@ pub fn scan_all_ssids() -> Result<Vec<String>> {
     #[cfg(target_os = "windows")]
     {
         use anyhow::Context;
-        use std::process::Command;
 
         trigger_active_wlan_scan();
 
-        let output = Command::new("netsh")
+        let output = netsh_command()
             .args(["wlan", "show", "networks"])
             .output()
             .context("failed to execute `netsh wlan show networks`")?;
@@ -280,7 +687,6 @@ pub fn connect_room(ssid: &str, passphrase: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         use anyhow::{anyhow, Context};
-        use std::process::Command;
 
         let escaped_ssid = xml_escape(ssid);
         let escaped_pass = xml_escape(passphrase);
@@ -316,7 +722,7 @@ pub fn connect_room(ssid: &str, passphrase: &str) -> Result<()> {
         std::fs::write(&temp_path, profile_xml)
             .context("failed to write temporary WLAN profile")?;
 
-        let add_status = Command::new("netsh")
+        let add_status = netsh_command()
             .args([
                 "wlan",
                 "add",
@@ -336,7 +742,7 @@ pub fn connect_room(ssid: &str, passphrase: &str) -> Result<()> {
             ));
         }
 
-        let conn_status = Command::new("netsh")
+        let conn_status = netsh_command()
             .args(["wlan", "connect", &format!("name={ssid}")])
             .output()
             .context("failed to run `netsh wlan connect`")?;
@@ -393,6 +799,16 @@ pub fn parse_all_netsh_ssids(stdout: &str) -> Vec<String> {
         }
     }
     ssids
+}
+
+/// `netsh` without flashing a console window from the GUI app.
+#[cfg(target_os = "windows")]
+fn netsh_command() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("netsh");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
 
 #[cfg(target_os = "windows")]

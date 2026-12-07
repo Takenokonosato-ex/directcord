@@ -11,6 +11,13 @@ pub struct Storage {
     attachments_dir: PathBuf,
 }
 
+/// A persisted message plus local-only metadata.
+#[derive(Debug, Clone)]
+pub struct StoredMessage {
+    pub message: ChatMessage,
+    pub edited_at_ms: Option<i64>,
+}
+
 impl Storage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db_path = path.as_ref();
@@ -85,6 +92,8 @@ impl Storage {
         )?;
         // Safe migration for existing Milestone 2 databases
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN attachment_json TEXT", []);
+        // Milestone 4: message editing
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN edited_at_ms INTEGER", []);
         Ok(())
     }
 
@@ -169,14 +178,20 @@ impl Storage {
         Ok(out)
     }
 
+    pub fn delete_group(&self, group_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM groups WHERE id = ?1", params![group_id])?;
+        Ok(())
+    }
+
     pub fn save_attachment_bytes(&self, file_id: Uuid, data: &[u8]) -> Result<PathBuf> {
-        let path = self.attachments_dir.join(format!("{file_id}.bin"));
+        let path = self.attachment_path(file_id);
         std::fs::write(&path, data)?;
         Ok(path)
     }
 
     pub fn load_attachment_bytes(&self, file_id: Uuid) -> Result<Vec<u8>> {
-        let path = self.attachments_dir.join(format!("{file_id}.bin"));
+        let path = self.attachment_path(file_id);
         std::fs::read(&path).with_context(|| format!("attachment {file_id} not found on disk"))
     }
 
@@ -207,13 +222,80 @@ impl Storage {
         Ok(())
     }
 
+    /// Load the newest `limit` messages, returned in chronological (oldest-first) order.
     pub fn load_recent_messages(&self, limit: usize) -> Result<Vec<ChatMessage>> {
+        Ok(self
+            .load_recent_stored(limit)?
+            .into_iter()
+            .map(|s| s.message)
+            .collect())
+    }
+
+    /// Author of a stored message, used to authorize remote edits / deletions.
+    pub fn message_sender(&self, message_id: Uuid) -> Result<Option<PeerId>> {
+        let conn = self.conn.lock().unwrap();
+        let hex: Option<String> = conn
+            .query_row(
+                "SELECT sender_hex FROM messages WHERE id = ?1",
+                params![message_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(hex.and_then(|h| PeerId::from_hex(&h).ok()))
+    }
+
+    pub fn edit_message(&self, message_id: Uuid, content: &str, edited_at_ms: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE messages SET content = ?2, edited_at_ms = ?3 WHERE id = ?1",
+            params![message_id.to_string(), content, edited_at_ms],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Delete a message together with its reactions and attachment file.
+    pub fn delete_message(&self, message_id: Uuid) -> Result<bool> {
+        let attachment: Option<AttachmentMeta> = {
+            let conn = self.conn.lock().unwrap();
+            let att_json: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT attachment_json FROM messages WHERE id = ?1",
+                    params![message_id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let n = conn.execute(
+                "DELETE FROM messages WHERE id = ?1",
+                params![message_id.to_string()],
+            )?;
+            conn.execute(
+                "DELETE FROM reactions WHERE message_id = ?1",
+                params![message_id.to_string()],
+            )?;
+            if n == 0 {
+                return Ok(false);
+            }
+            att_json.flatten().and_then(|s| serde_json::from_str(&s).ok())
+        };
+        if let Some(att) = attachment {
+            let _ = std::fs::remove_file(self.attachment_path(att.file_id));
+        }
+        Ok(true)
+    }
+
+    fn attachment_path(&self, file_id: Uuid) -> PathBuf {
+        self.attachments_dir.join(format!("{file_id}.bin"))
+    }
+
+    /// Load the newest `limit` messages (with edit metadata) in chronological order.
+    pub fn load_recent_stored(&self, limit: usize) -> Result<Vec<StoredMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp_ms, sender_hex, sender_name, scope_kind, scope_key, content, reply_to, attachment_json
-             FROM messages
-             ORDER BY timestamp_ms ASC
-             LIMIT ?1",
+            "SELECT id, timestamp_ms, sender_hex, sender_name, scope_kind, scope_key, content, reply_to, attachment_json, edited_at_ms
+             FROM (
+                 SELECT * FROM messages ORDER BY timestamp_ms DESC LIMIT ?1
+             )
+             ORDER BY timestamp_ms ASC",
         )?;
 
         let rows = stmt.query_map(params![limit as i64], |row| {
@@ -227,12 +309,14 @@ impl Storage {
                 row.get::<_, String>(6)?,
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
             ))
         })?;
 
         let mut messages = Vec::new();
         for row in rows {
-            let (id_s, ts, sender_hex, sender_name, kind, key, content, reply_s, att_s) = row?;
+            let (id_s, ts, sender_hex, sender_name, kind, key, content, reply_s, att_s, edited) =
+                row?;
             let Ok(id) = Uuid::parse_str(&id_s) else {
                 continue;
             };
@@ -251,15 +335,18 @@ impl Storage {
             let reply_to = reply_s.and_then(|s| Uuid::parse_str(&s).ok());
             let attachment: Option<AttachmentMeta> =
                 att_s.and_then(|s| serde_json::from_str(&s).ok());
-            messages.push(ChatMessage {
-                id,
-                timestamp_ms: ts,
-                sender,
-                sender_name,
-                scope,
-                content,
-                reply_to,
-                attachment,
+            messages.push(StoredMessage {
+                message: ChatMessage {
+                    id,
+                    timestamp_ms: ts,
+                    sender,
+                    sender_name,
+                    scope,
+                    content,
+                    reply_to,
+                    attachment,
+                },
+                edited_at_ms: edited,
             });
         }
         Ok(messages)
@@ -304,9 +391,20 @@ impl Storage {
         Ok(map)
     }
 
+    /// Delete all messages, reactions and stored attachment files.
     pub fn clear_history(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM messages; DELETE FROM reactions;")?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute_batch("DELETE FROM messages; DELETE FROM reactions;")?;
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.attachments_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("bin") {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -359,5 +457,39 @@ mod tests {
 
         let reactions = storage.load_reactions().expect("load reactions");
         assert_eq!(reactions[&msg.id.to_string()]["👍"].len(), 1);
+    }
+
+    #[test]
+    fn recent_messages_returns_newest_in_chronological_order() {
+        let storage = Storage::open_in_memory().expect("open mem db");
+        let (id, _) = storage.load_or_create_profile("Alice").unwrap();
+        for i in 0..10 {
+            let mut m = ChatMessage::new(id.peer_id(), "Alice", ChatScope::Broadcast, format!("m{i}"), None);
+            m.timestamp_ms = 1_000 + i;
+            storage.save_message(&m, id.peer_id()).unwrap();
+        }
+        let loaded = storage.load_recent_messages(3).unwrap();
+        let contents: Vec<_> = loaded.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["m7", "m8", "m9"]);
+    }
+
+    #[test]
+    fn edit_and_delete_message() {
+        let storage = Storage::open_in_memory().expect("open mem db");
+        let (id, _) = storage.load_or_create_profile("Alice").unwrap();
+        let m = ChatMessage::new(id.peer_id(), "Alice", ChatScope::Broadcast, "before", None);
+        storage.save_message(&m, id.peer_id()).unwrap();
+        assert_eq!(storage.message_sender(m.id).unwrap(), Some(id.peer_id()));
+
+        assert!(storage.edit_message(m.id, "after", 42).unwrap());
+        let stored = storage.load_recent_stored(10).unwrap();
+        assert_eq!(stored[0].message.content, "after");
+        assert_eq!(stored[0].edited_at_ms, Some(42));
+
+        storage.save_reaction(m.id, id.peer_id(), "🔥", true).unwrap();
+        assert!(storage.delete_message(m.id).unwrap());
+        assert!(storage.load_recent_messages(10).unwrap().is_empty());
+        assert!(storage.load_reactions().unwrap().is_empty());
+        assert!(!storage.delete_message(m.id).unwrap());
     }
 }

@@ -12,6 +12,7 @@ directcord-protocol = { path = "../directcord-protocol" }
 quinn = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
+sha2 = "0.10"
 socket2 = "0.5"
 tokio = { workspace = true }
 tracing = { workspace = true }
