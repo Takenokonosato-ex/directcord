@@ -238,7 +238,7 @@ async fn run_interactive(node: P2pNode, initial_connect: Option<SocketAddr>) -> 
                         );
                     }
                 },
-                NodeEvent::Log(_) => {}
+                NodeEvent::Log(_) | NodeEvent::FileReceived { .. } | NodeEvent::ReactionReceived { .. } | NodeEvent::VoiceStateChanged { .. } | NodeEvent::VoiceAudioReceived { .. } => {}
                 NodeEvent::Typing {
                     display_name,
                     is_typing,

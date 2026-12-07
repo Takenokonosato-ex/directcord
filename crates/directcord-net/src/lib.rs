@@ -3,8 +3,8 @@ mod tls;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use directcord_protocol::{
-    ChatMessage, ChatScope, DiscoveryBeacon, GroupInfo, Identity, PacketPayload, PeerId,
-    WirePacket, MAX_FRAME_SIZE,
+    AttachmentMeta, ChatMessage, ChatScope, DiscoveryBeacon, GroupInfo, Identity, PacketPayload,
+    PeerId, WirePacket, MAX_FRAME_SIZE,
 };
 use quinn::{Connection, Endpoint};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 pub const DEFAULT_DISCOVERY_PORT: u16 = 45678;
 pub const DEFAULT_QUIC_PORT: u16 = 45679;
+const VOICE_DATAGRAM_MAGIC: &[u8; 4] = b"DCVA";
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -52,12 +53,32 @@ pub enum NodeEvent {
     PeerConnected(PeerInfo),
     PeerDisconnected(PeerId),
     MessageReceived(ChatMessage),
+    FileReceived {
+        message: ChatMessage,
+        data: Vec<u8>,
+    },
     GroupCreated(GroupInfo),
     Typing {
         peer_id: PeerId,
         display_name: String,
         scope: ChatScope,
         is_typing: bool,
+    },
+    ReactionReceived {
+        peer_id: PeerId,
+        message_id: Uuid,
+        emoji: String,
+        added: bool,
+    },
+    VoiceStateChanged {
+        peer_id: PeerId,
+        display_name: String,
+        channel_id: Option<String>,
+    },
+    VoiceAudioReceived {
+        peer_id: PeerId,
+        sample_rate: u32,
+        pcm_i16_le: Vec<u8>,
     },
     Log(String),
 }
@@ -75,10 +96,12 @@ struct NodeInner {
     peers: RwLock<HashMap<PeerId, PeerHandle>>,
     connecting: RwLock<HashSet<PeerId>>,
     groups: RwLock<HashMap<String, GroupInfo>>,
+    local_voice_channel: RwLock<Option<String>>,
+    peer_voice_channels: RwLock<HashMap<PeerId, String>>,
     events_tx: broadcast::Sender<NodeEvent>,
 }
 
-/// Core P2P QUIC node supporting Broadcast, Group, and Direct (1-on-1) messaging.
+/// Core P2P QUIC node supporting Broadcast, Group, Direct (1-on-1), File Transfer, Reactions, and Voice.
 #[derive(Clone)]
 pub struct P2pNode {
     inner: Arc<NodeInner>,
@@ -92,7 +115,7 @@ impl P2pNode {
         endpoint.set_default_client_config(client_config);
 
         let local_addr = endpoint.local_addr()?;
-        let (events_tx, _) = broadcast::channel(512);
+        let (events_tx, _) = broadcast::channel(1024);
 
         let inner = Arc::new(NodeInner {
             identity,
@@ -102,6 +125,8 @@ impl P2pNode {
             peers: RwLock::new(HashMap::new()),
             connecting: RwLock::new(HashSet::new()),
             groups: RwLock::new(HashMap::new()),
+            local_voice_channel: RwLock::new(None),
+            peer_voice_channels: RwLock::new(HashMap::new()),
             events_tx,
         });
 
@@ -194,7 +219,6 @@ impl P2pNode {
             .map(|h| h.info.clone())
     }
 
-    /// Explicitly connect to a peer at `addr`.
     pub async fn connect_peer(&self, addr: SocketAddr) -> Result<()> {
         self.emit_log(format!("QUIC接続試行: {addr}"));
         let connecting = self
@@ -211,35 +235,59 @@ impl P2pNode {
         Ok(())
     }
 
-    pub async fn send_broadcast(&self, content: impl Into<String>) -> Result<ChatMessage> {
+    async fn connections_for_scope(&self, scope: &ChatScope) -> Result<Vec<Connection>> {
+        let peers = self.inner.peers.read().await;
+        match scope {
+            ChatScope::Broadcast => Ok(peers.values().map(|h| h.conn.clone()).collect()),
+            ChatScope::Direct { target } => {
+                let conn = peers
+                    .get(target)
+                    .map(|h| h.conn.clone())
+                    .ok_or_else(|| anyhow!("peer {target} is not connected"))?;
+                Ok(vec![conn])
+            }
+            ChatScope::Group { group_id } => {
+                let members = self
+                    .inner
+                    .groups
+                    .read()
+                    .await
+                    .get(group_id)
+                    .map(|g| g.members.clone())
+                    .ok_or_else(|| anyhow!("group '{group_id}' not found"))?;
+                Ok(members
+                    .iter()
+                    .filter(|id| **id != self.peer_id())
+                    .filter_map(|id| peers.get(id).map(|h| h.conn.clone()))
+                    .collect())
+            }
+        }
+    }
+
+    pub async fn send_message(
+        &self,
+        scope: ChatScope,
+        content: impl Into<String>,
+        reply_to: Option<Uuid>,
+    ) -> Result<ChatMessage> {
+        let conns = self.connections_for_scope(&scope).await?;
         let display_name = self.display_name().await;
-        let msg = ChatMessage::new(
-            self.peer_id(),
-            display_name,
-            ChatScope::Broadcast,
-            content,
-            None,
-        );
+        let msg = ChatMessage::new(self.peer_id(), display_name, scope, content, reply_to);
         let packet = self
             .inner
             .identity
             .sign_packet(PacketPayload::Chat(msg.clone()))?;
 
-        let conns: Vec<Connection> = self
-            .inner
-            .peers
-            .read()
-            .await
-            .values()
-            .map(|h| h.conn.clone())
-            .collect();
-
         for conn in conns {
             if let Err(e) = send_packet(&conn, &packet).await {
-                warn!("failed to send broadcast to peer {}: {e}", conn.remote_address());
+                warn!("failed to send message to {}: {e}", conn.remote_address());
             }
         }
         Ok(msg)
+    }
+
+    pub async fn send_broadcast(&self, content: impl Into<String>) -> Result<ChatMessage> {
+        self.send_message(ChatScope::Broadcast, content, None).await
     }
 
     pub async fn send_direct(
@@ -247,29 +295,79 @@ impl P2pNode {
         target: PeerId,
         content: impl Into<String>,
     ) -> Result<ChatMessage> {
-        let conn = self
-            .inner
-            .peers
-            .read()
+        self.send_message(ChatScope::Direct { target }, content, None)
             .await
-            .get(&target)
-            .map(|h| h.conn.clone())
-            .ok_or_else(|| anyhow!("peer {target} is not connected"))?;
+    }
 
-        let display_name = self.display_name().await;
-        let msg = ChatMessage::new(
-            self.peer_id(),
-            display_name,
-            ChatScope::Direct { target },
+    pub async fn send_group(
+        &self,
+        group_id: &str,
+        content: impl Into<String>,
+    ) -> Result<ChatMessage> {
+        self.send_message(
+            ChatScope::Group {
+                group_id: group_id.to_string(),
+            },
             content,
             None,
-        );
-        let packet = self
-            .inner
-            .identity
-            .sign_packet(PacketPayload::Chat(msg.clone()))?;
-        send_packet(&conn, &packet).await?;
+        )
+        .await
+    }
+
+    /// Send a file, image, or video attachment over a dedicated QUIC stream to the target scope.
+    pub async fn send_file(
+        &self,
+        scope: ChatScope,
+        file_name: String,
+        mime_type: String,
+        caption: String,
+        data: Vec<u8>,
+        reply_to: Option<Uuid>,
+    ) -> Result<ChatMessage> {
+        if data.len() > 50 * 1024 * 1024 {
+            return Err(anyhow!("ファイルサイズ上限 (50MB) を超えています"));
+        }
+        let conns = self.connections_for_scope(&scope).await?;
+        let display_name = self.display_name().await;
+        let attachment = AttachmentMeta {
+            file_id: Uuid::new_v4(),
+            file_name,
+            mime_type,
+            size_bytes: data.len() as u64,
+        };
+        let msg = ChatMessage::new(self.peer_id(), display_name, scope, caption, reply_to)
+            .with_attachment(attachment);
+
+        let packet = self.inner.identity.sign_packet(PacketPayload::FileTransfer {
+            message: msg.clone(),
+            data,
+        })?;
+
+        for conn in conns {
+            if let Err(e) = send_packet(&conn, &packet).await {
+                warn!("failed to send file to {}: {e}", conn.remote_address());
+            }
+        }
         Ok(msg)
+    }
+
+    pub async fn send_reaction(
+        &self,
+        scope: ChatScope,
+        message_id: Uuid,
+        emoji: String,
+        added: bool,
+    ) -> Result<()> {
+        let conns = self.connections_for_scope(&scope).await?;
+        let packet = self.inner.identity.sign_packet(PacketPayload::Reaction {
+            message_id,
+            emoji,
+            added,
+        })?;
+        for conn in conns {
+            let _ = send_packet(&conn, &packet).await;
+        }
+        Ok(())
     }
 
     pub async fn create_group(
@@ -315,60 +413,11 @@ impl P2pNode {
         Ok(group)
     }
 
-    pub async fn send_group(
-        &self,
-        group_id: &str,
-        content: impl Into<String>,
-    ) -> Result<ChatMessage> {
-        let members = self
-            .inner
-            .groups
-            .read()
-            .await
-            .get(group_id)
-            .map(|g| g.members.clone())
-            .ok_or_else(|| anyhow!("group '{group_id}' not found"))?;
-
-        let display_name = self.display_name().await;
-        let msg = ChatMessage::new(
-            self.peer_id(),
-            display_name,
-            ChatScope::Group {
-                group_id: group_id.to_string(),
-            },
-            content,
-            None,
-        );
-        let packet = self
-            .inner
-            .identity
-            .sign_packet(PacketPayload::Chat(msg.clone()))?;
-
-        let conns: Vec<Connection> = {
-            let peers = self.inner.peers.read().await;
-            members
-                .iter()
-                .filter(|id| **id != self.peer_id())
-                .filter_map(|id| peers.get(id).map(|h| h.conn.clone()))
-                .collect()
-        };
-
-        for conn in conns {
-            if let Err(e) = send_packet(&conn, &packet).await {
-                warn!("failed to send group msg to {}: {e}", conn.remote_address());
-            }
-        }
-        Ok(msg)
-    }
-
     pub async fn send_typing(&self, scope: ChatScope, is_typing: bool) -> Result<()> {
-        let packet = self
-            .inner
-            .identity
-            .sign_packet(PacketPayload::Typing {
-                scope: scope.clone(),
-                is_typing,
-            })?;
+        let packet = self.inner.identity.sign_packet(PacketPayload::Typing {
+            scope: scope.clone(),
+            is_typing,
+        })?;
 
         let conns: Vec<Connection> = {
             let peers = self.inner.peers.read().await;
@@ -384,6 +433,51 @@ impl P2pNode {
             let _ = send_packet(&conn, &packet).await;
         }
         Ok(())
+    }
+
+    /// Join or leave a voice channel (or 1-on-1 call channel).
+    pub async fn set_voice_channel(&self, channel_id: Option<String>) -> Result<()> {
+        *self.inner.local_voice_channel.write().await = channel_id.clone();
+        let packet = self
+            .inner
+            .identity
+            .sign_packet(PacketPayload::VoiceState { channel_id })?;
+        let conns: Vec<Connection> = self
+            .inner
+            .peers
+            .read()
+            .await
+            .values()
+            .map(|h| h.conn.clone())
+            .collect();
+        for conn in conns {
+            let _ = send_packet(&conn, &packet).await;
+        }
+        Ok(())
+    }
+
+    /// Broadcast a low-latency PCM audio frame over QUIC unreliable datagrams to peers in the same voice channel.
+    pub async fn send_voice_audio(&self, sample_rate: u32, pcm_i16_le: &[u8]) {
+        let Some(my_chan) = self.inner.local_voice_channel.read().await.clone() else {
+            return;
+        };
+
+        let mut frame = Vec::with_capacity(4 + 32 + 4 + pcm_i16_le.len());
+        frame.extend_from_slice(VOICE_DATAGRAM_MAGIC);
+        frame.extend_from_slice(&self.peer_id().0);
+        frame.extend_from_slice(&sample_rate.to_le_bytes());
+        frame.extend_from_slice(pcm_i16_le);
+        let bytes = bytes::Bytes::from(frame);
+
+        let peer_chans = self.inner.peer_voice_channels.read().await;
+        let peers = self.inner.peers.read().await;
+        for (pid, ch) in peer_chans.iter() {
+            if *ch == my_chan {
+                if let Some(handle) = peers.get(pid) {
+                    let _ = handle.conn.send_datagram(bytes.clone());
+                }
+            }
+        }
     }
 
     pub fn shutdown(&self) {
@@ -417,6 +511,44 @@ impl P2pNode {
             quic_port: self.inner.local_addr.port(),
         })?;
         send_packet(&conn, &hello).await?;
+
+        // Also announce current voice channel if already in a call
+        if let Some(ch) = self.inner.local_voice_channel.read().await.clone() {
+            if let Ok(vs) = self
+                .inner
+                .identity
+                .sign_packet(PacketPayload::VoiceState {
+                    channel_id: Some(ch),
+                })
+            {
+                let _ = send_packet(&conn, &vs).await;
+            }
+        }
+
+        // Spawn low-latency QUIC datagram reader for voice audio
+        let dgram_conn = conn.clone();
+        let dgram_node = self.clone();
+        tokio::spawn(async move {
+            while let Ok(data) = dgram_conn.read_datagram().await {
+                if data.len() <= 40 || &data[0..4] != VOICE_DATAGRAM_MAGIC {
+                    continue;
+                }
+                let mut pid_bytes = [0u8; 32];
+                pid_bytes.copy_from_slice(&data[4..36]);
+                let peer_id = PeerId(pid_bytes);
+                if peer_id == dgram_node.peer_id() {
+                    continue;
+                }
+                let sample_rate =
+                    u32::from_le_bytes([data[36], data[37], data[38], data[39]]);
+                let pcm_i16_le = data[40..].to_vec();
+                let _ = dgram_node.inner.events_tx.send(NodeEvent::VoiceAudioReceived {
+                    peer_id,
+                    sample_rate,
+                    pcm_i16_le,
+                });
+            }
+        });
 
         let node = self.clone();
         tokio::spawn(async move {
@@ -482,10 +614,18 @@ impl P2pNode {
                             }
                             PacketPayload::Chat(msg) => {
                                 if msg.sender != packet.sender {
-                                    warn!("sender mismatch in ChatMessage; dropping");
                                     continue;
                                 }
                                 let _ = node.inner.events_tx.send(NodeEvent::MessageReceived(msg));
+                            }
+                            PacketPayload::FileTransfer { message, data } => {
+                                if message.sender != packet.sender {
+                                    continue;
+                                }
+                                let _ = node
+                                    .inner
+                                    .events_tx
+                                    .send(NodeEvent::FileReceived { message, data });
                             }
                             PacketPayload::GroupCreate(group) => {
                                 node.inner
@@ -511,6 +651,44 @@ impl P2pNode {
                                     is_typing,
                                 });
                             }
+                            PacketPayload::Reaction {
+                                message_id,
+                                emoji,
+                                added,
+                            } => {
+                                let _ = node.inner.events_tx.send(NodeEvent::ReactionReceived {
+                                    peer_id: packet.sender,
+                                    message_id,
+                                    emoji,
+                                    added,
+                                });
+                            }
+                            PacketPayload::VoiceState { channel_id } => {
+                                {
+                                    let mut map = node.inner.peer_voice_channels.write().await;
+                                    match &channel_id {
+                                        Some(ch) => {
+                                            map.insert(packet.sender, ch.clone());
+                                        }
+                                        None => {
+                                            map.remove(&packet.sender);
+                                        }
+                                    }
+                                }
+                                let display_name = node
+                                    .inner
+                                    .peers
+                                    .read()
+                                    .await
+                                    .get(&packet.sender)
+                                    .map(|h| h.info.display_name.clone())
+                                    .unwrap_or_else(|| packet.sender.short());
+                                let _ = node.inner.events_tx.send(NodeEvent::VoiceStateChanged {
+                                    peer_id: packet.sender,
+                                    display_name,
+                                    channel_id,
+                                });
+                            }
                             PacketPayload::Ping(nonce) => {
                                 if let Ok(pong) =
                                     node.inner.identity.sign_packet(PacketPayload::Pong(nonce))
@@ -520,8 +698,7 @@ impl P2pNode {
                             }
                             PacketPayload::Pong(_)
                             | PacketPayload::GroupJoin { .. }
-                            | PacketPayload::GroupLeave { .. }
-                            | PacketPayload::Reaction { .. } => {}
+                            | PacketPayload::GroupLeave { .. } => {}
                         }
                     }
                     Err(e) => {
@@ -532,6 +709,7 @@ impl P2pNode {
             }
 
             if let Some(pid) = remote_peer_id {
+                node.inner.peer_voice_channels.write().await.remove(&pid);
                 let removed = node.inner.peers.write().await.remove(&pid).is_some();
                 if removed {
                     node.emit_log(format!("ピア切断: #{}", pid.short()));
@@ -559,13 +737,15 @@ impl P2pNode {
                 }
             };
 
-            // Sender task: broadcast to both global broadcast AND Windows Wi-Fi Direct subnet (192.168.137.255)
             let tx_sock = socket.clone();
             let tx_node = node.clone();
             tokio::spawn(async move {
                 let targets = [
                     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, discovery_port)),
-                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 137, 255), discovery_port)),
+                    SocketAddr::V4(SocketAddrV4::new(
+                        Ipv4Addr::new(192, 168, 137, 255),
+                        discovery_port,
+                    )),
                 ];
                 let mut interval = tokio::time::interval(Duration::from_secs(2));
                 loop {
@@ -584,7 +764,6 @@ impl P2pNode {
                 }
             });
 
-            // Receiver loop
             let mut buf = [0u8; 1024];
             loop {
                 let Ok((n, src)) = socket.recv_from(&mut buf).await else {
@@ -617,7 +796,6 @@ impl P2pNode {
                     if let Err(e) = node_clone.connect_peer(target).await {
                         node_clone.emit_log(format!("自動接続失敗 ({target}): {e}"));
                     }
-                    // Allow retry after short cooldown if still not connected
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     node_clone.inner.connecting.write().await.remove(&pid);
                 });

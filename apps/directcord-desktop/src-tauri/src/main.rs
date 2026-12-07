@@ -1,15 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use directcord_net::{NodeConfig, NodeEvent, P2pNode, PeerInfo, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT};
-use directcord_protocol::{ChatMessage, ChatScope, GroupInfo, PeerId};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use directcord_net::{
+    NodeConfig, NodeEvent, P2pNode, PeerInfo, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT,
+};
+use directcord_protocol::{AttachmentMeta, ChatMessage, ChatScope, GroupInfo, PeerId};
 use directcord_storage::Storage;
 use directcord_wifidirect::{AutoConnectOutcome, DiscoveredRoom, WiFiDirectHost};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize)]
 struct PeerDto {
@@ -57,6 +63,20 @@ enum ScopeDto {
     Direct { peer_id: String },
 }
 
+impl ScopeDto {
+    fn to_proto(&self) -> Result<ChatScope, String> {
+        match self {
+            ScopeDto::Broadcast => Ok(ChatScope::Broadcast),
+            ScopeDto::Group { group_id } => Ok(ChatScope::Group {
+                group_id: group_id.clone(),
+            }),
+            ScopeDto::Direct { peer_id } => Ok(ChatScope::Direct {
+                target: PeerId::from_hex(peer_id).map_err(|e| e.to_string())?,
+            }),
+        }
+    }
+}
+
 impl From<ChatScope> for ScopeDto {
     fn from(s: ChatScope) -> Self {
         match s {
@@ -70,6 +90,25 @@ impl From<ChatScope> for ScopeDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct AttachmentDto {
+    file_id: String,
+    file_name: String,
+    mime_type: String,
+    size_bytes: u64,
+}
+
+impl From<AttachmentMeta> for AttachmentDto {
+    fn from(a: AttachmentMeta) -> Self {
+        Self {
+            file_id: a.file_id.to_string(),
+            file_name: a.file_name,
+            mime_type: a.mime_type,
+            size_bytes: a.size_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct MessageDto {
     id: String,
     timestamp_ms: i64,
@@ -78,6 +117,8 @@ struct MessageDto {
     sender_name: String,
     scope: ScopeDto,
     content: String,
+    reply_to: Option<String>,
+    attachment: Option<AttachmentDto>,
 }
 
 impl From<ChatMessage> for MessageDto {
@@ -90,6 +131,8 @@ impl From<ChatMessage> for MessageDto {
             sender_name: m.sender_name,
             scope: m.scope.into(),
             content: m.content,
+            reply_to: m.reply_to.map(|u| u.to_string()),
+            attachment: m.attachment.map(AttachmentDto::from),
         }
     }
 }
@@ -134,6 +177,7 @@ struct InitialStateDto {
     peers: Vec<PeerDto>,
     groups: Vec<GroupDto>,
     messages: Vec<MessageDto>,
+    reactions: HashMap<String, HashMap<String, Vec<String>>>,
     logs: Vec<LogEntryDto>,
 }
 
@@ -150,6 +194,22 @@ enum AppEventDto {
         display_name: String,
         scope: ScopeDto,
         is_typing: bool,
+    },
+    Reaction {
+        peer_id: String,
+        message_id: String,
+        emoji: String,
+        added: bool,
+    },
+    VoiceState {
+        peer_id: String,
+        display_name: String,
+        channel_id: Option<String>,
+    },
+    VoiceAudio {
+        peer_id: String,
+        sample_rate: u32,
+        pcm_base64: String,
     },
     Log { entry: LogEntryDto },
 }
@@ -363,11 +423,12 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto
         .collect();
     let messages = state
         .storage
-        .load_recent_messages(300)
+        .load_recent_messages(400)
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(MessageDto::from)
         .collect();
+    let reactions = state.storage.load_reactions().unwrap_or_default();
     let wifi_status = state.wifi_status.lock().unwrap().clone();
     let logs = state.logs.lock().unwrap().clone();
 
@@ -380,6 +441,7 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto
         peers,
         groups,
         messages,
+        reactions,
         logs,
     })
 }
@@ -413,7 +475,6 @@ async fn join_open_room(
     state: State<'_, AppState>,
     ssid: String,
 ) -> Result<(), String> {
-    // Stop hosting if currently hosting
     {
         let mut guard = state.wifi_host.lock().unwrap();
         *guard = None;
@@ -439,10 +500,17 @@ async fn join_open_room(
 }
 
 #[tauri::command]
-async fn send_broadcast(state: State<'_, AppState>, content: String) -> Result<MessageDto, String> {
+async fn send_chat_message(
+    state: State<'_, AppState>,
+    scope: ScopeDto,
+    content: String,
+    reply_to: Option<String>,
+) -> Result<MessageDto, String> {
+    let proto_scope = scope.to_proto()?;
+    let reply_uuid = reply_to.and_then(|s| Uuid::parse_str(&s).ok());
     let msg = state
         .node
-        .send_broadcast(content)
+        .send_message(proto_scope, content, reply_uuid)
         .await
         .map_err(|e| e.to_string())?;
     let _ = state.storage.save_message(&msg, state.node.peer_id());
@@ -450,34 +518,78 @@ async fn send_broadcast(state: State<'_, AppState>, content: String) -> Result<M
 }
 
 #[tauri::command]
-async fn send_group(
+async fn send_file_base64(
+    app: AppHandle,
     state: State<'_, AppState>,
-    group_id: String,
-    content: String,
+    scope: ScopeDto,
+    file_name: String,
+    mime_type: String,
+    caption: String,
+    data_base64: String,
+    reply_to: Option<String>,
 ) -> Result<MessageDto, String> {
+    let bytes = B64
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("base64デコードエラー: {e}"))?;
+    let proto_scope = scope.to_proto()?;
+    let reply_uuid = reply_to.and_then(|s| Uuid::parse_str(&s).ok());
+
     let msg = state
         .node
-        .send_group(&group_id, content)
+        .send_file(
+            proto_scope,
+            file_name.clone(),
+            mime_type,
+            caption,
+            bytes.clone(),
+            reply_uuid,
+        )
         .await
         .map_err(|e| e.to_string())?;
+
+    if let Some(att) = &msg.attachment {
+        let _ = state.storage.save_attachment_bytes(att.file_id, &bytes);
+    }
     let _ = state.storage.save_message(&msg, state.node.peer_id());
+    push_log(
+        &app,
+        &state.logs,
+        format!("ファイル送信完了: {file_name} ({} KB)", bytes.len() / 1024),
+    );
     Ok(msg.into())
 }
 
 #[tauri::command]
-async fn send_direct(
+async fn read_attachment_base64(
     state: State<'_, AppState>,
-    target_peer_id: String,
-    content: String,
-) -> Result<MessageDto, String> {
-    let target = PeerId::from_hex(&target_peer_id).map_err(|e| e.to_string())?;
-    let msg = state
-        .node
-        .send_direct(target, content)
-        .await
+    file_id: String,
+) -> Result<String, String> {
+    let uuid = Uuid::parse_str(&file_id).map_err(|e| e.to_string())?;
+    let bytes = state
+        .storage
+        .load_attachment_bytes(uuid)
         .map_err(|e| e.to_string())?;
-    let _ = state.storage.save_message(&msg, state.node.peer_id());
-    Ok(msg.into())
+    Ok(B64.encode(bytes))
+}
+
+#[tauri::command]
+async fn send_reaction(
+    state: State<'_, AppState>,
+    scope: ScopeDto,
+    message_id: String,
+    emoji: String,
+    added: bool,
+) -> Result<(), String> {
+    let proto_scope = scope.to_proto()?;
+    let mid = Uuid::parse_str(&message_id).map_err(|e| e.to_string())?;
+    let _ = state
+        .storage
+        .save_reaction(mid, state.node.peer_id(), &emoji, added);
+    let _ = state
+        .node
+        .send_reaction(proto_scope, mid, emoji, added)
+        .await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -507,14 +619,46 @@ async fn send_typing(
     scope: ScopeDto,
     is_typing: bool,
 ) -> Result<(), String> {
-    let proto_scope = match scope {
-        ScopeDto::Broadcast => ChatScope::Broadcast,
-        ScopeDto::Group { group_id } => ChatScope::Group { group_id },
-        ScopeDto::Direct { peer_id } => ChatScope::Direct {
-            target: PeerId::from_hex(&peer_id).map_err(|e| e.to_string())?,
-        },
-    };
+    let proto_scope = scope.to_proto()?;
     let _ = state.node.send_typing(proto_scope, is_typing).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn join_voice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<(), String> {
+    state
+        .node
+        .set_voice_channel(Some(channel_id.clone()))
+        .await
+        .map_err(|e| e.to_string())?;
+    push_log(&app, &state.logs, format!("ボイスチャンネル参加: {channel_id}"));
+    Ok(())
+}
+
+#[tauri::command]
+async fn leave_voice(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .node
+        .set_voice_channel(None)
+        .await
+        .map_err(|e| e.to_string())?;
+    push_log(&app, &state.logs, "ボイスチャンネルから退出");
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_voice_frame(
+    state: State<'_, AppState>,
+    sample_rate: u32,
+    pcm_base64: String,
+) -> Result<(), String> {
+    if let Ok(bytes) = B64.decode(pcm_base64.as_bytes()) {
+        state.node.send_voice_audio(sample_rate, &bytes).await;
+    }
     Ok(())
 }
 
@@ -526,6 +670,11 @@ async fn set_display_name(state: State<'_, AppState>, name: String) -> Result<()
         .update_display_name(&name)
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+async fn clear_chat_history(state: State<'_, AppState>) -> Result<(), String> {
+    state.storage.clear_history().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -565,15 +714,16 @@ fn main() {
                     display_name,
                     enable_discovery: true,
                 };
-                let (node, fallback_used) = match P2pNode::start(identity.clone(), config.clone()).await {
-                    Ok(n) => (n, false),
-                    Err(_) => {
-                        let mut fallback = config;
-                        fallback.bind_addr =
-                            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-                        (P2pNode::start(identity, fallback).await?, true)
-                    }
-                };
+                let (node, fallback_used) =
+                    match P2pNode::start(identity.clone(), config.clone()).await {
+                        Ok(n) => (n, false),
+                        Err(_) => {
+                            let mut fallback = config;
+                            fallback.bind_addr =
+                                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+                            (P2pNode::start(identity, fallback).await?, true)
+                        }
+                    };
                 node.seed_groups(saved_groups).await;
                 anyhow::Ok((node, fallback_used))
             })?;
@@ -591,7 +741,7 @@ fn main() {
                 push_log(
                     app.handle(),
                     &logs,
-                    "注意: ポート45679が使用中のため別ポートで起動しました（directcord-test.exe等が起動中なら閉じてください）",
+                    "注意: ポート45679が使用中のため別ポートで起動しました",
                 );
             }
 
@@ -633,6 +783,28 @@ fn main() {
                                 },
                             );
                         }
+                        NodeEvent::FileReceived { message, data } => {
+                            if let Some(att) = &message.attachment {
+                                let _ = storage_clone.save_attachment_bytes(att.file_id, &data);
+                                push_log(
+                                    &app_handle,
+                                    &logs_clone,
+                                    format!(
+                                        "ファイル受信: {} ({} KB) from {}",
+                                        att.file_name,
+                                        data.len() / 1024,
+                                        message.sender_name
+                                    ),
+                                );
+                            }
+                            let _ = storage_clone.save_message(&message, local_peer);
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::Message {
+                                    message: message.into(),
+                                },
+                            );
+                        }
                         NodeEvent::GroupCreated(g) => {
                             let _ = storage_clone.save_group(&g);
                             let _ = app_handle.emit(
@@ -653,6 +825,51 @@ fn main() {
                                     display_name,
                                     scope: scope.into(),
                                     is_typing,
+                                },
+                            );
+                        }
+                        NodeEvent::ReactionReceived {
+                            peer_id,
+                            message_id,
+                            emoji,
+                            added,
+                        } => {
+                            let _ = storage_clone.save_reaction(message_id, peer_id, &emoji, added);
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::Reaction {
+                                    peer_id: peer_id.to_hex(),
+                                    message_id: message_id.to_string(),
+                                    emoji,
+                                    added,
+                                },
+                            );
+                        }
+                        NodeEvent::VoiceStateChanged {
+                            peer_id,
+                            display_name,
+                            channel_id,
+                        } => {
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::VoiceState {
+                                    peer_id: peer_id.to_hex(),
+                                    display_name,
+                                    channel_id,
+                                },
+                            );
+                        }
+                        NodeEvent::VoiceAudioReceived {
+                            peer_id,
+                            sample_rate,
+                            pcm_i16_le,
+                        } => {
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::VoiceAudio {
+                                    peer_id: peer_id.to_hex(),
+                                    sample_rate,
+                                    pcm_base64: B64.encode(pcm_i16_le),
                                 },
                             );
                         }
@@ -685,12 +902,17 @@ fn main() {
             auto_connect_wifi,
             scan_nearby_rooms,
             join_open_room,
-            send_broadcast,
-            send_group,
-            send_direct,
+            send_chat_message,
+            send_file_base64,
+            read_attachment_base64,
+            send_reaction,
             create_group,
             send_typing,
+            join_voice,
+            leave_voice,
+            send_voice_frame,
             set_display_name,
+            clear_chat_history,
             connect_manual_addr
         ])
         .run(tauri::generate_context!())

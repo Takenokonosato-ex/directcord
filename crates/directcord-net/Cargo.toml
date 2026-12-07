@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+bytes = "1.7"
 chrono = { workspace = true }
 directcord-protocol = { path = "../directcord-protocol" }
 quinn = { workspace = true }

@@ -17,6 +17,13 @@ export type ScopeDto =
   | { kind: "group"; group_id: string }
   | { kind: "direct"; peer_id: string };
 
+export interface AttachmentDto {
+  file_id: string;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+}
+
 export interface MessageDto {
   id: string;
   timestamp_ms: number;
@@ -25,6 +32,8 @@ export interface MessageDto {
   sender_name: string;
   scope: ScopeDto;
   content: string;
+  reply_to?: string | null;
+  attachment?: AttachmentDto | null;
 }
 
 export interface WifiStatusDto {
@@ -44,6 +53,9 @@ export interface LogEntryDto {
   message: string;
 }
 
+/** message_id -> emoji -> peer_ids[] */
+export type ReactionsMap = Record<string, Record<string, string[]>>;
+
 export interface InitialStateDto {
   self_peer_id: string;
   self_short_id: string;
@@ -53,6 +65,7 @@ export interface InitialStateDto {
   peers: PeerDto[];
   groups: GroupDto[];
   messages: MessageDto[];
+  reactions: ReactionsMap;
   logs: LogEntryDto[];
 }
 
@@ -69,9 +82,50 @@ export type AppEventDto =
       scope: ScopeDto;
       is_typing: boolean;
     }
+  | {
+      type: "reaction";
+      peer_id: string;
+      message_id: string;
+      emoji: string;
+      added: boolean;
+    }
+  | {
+      type: "voice_state";
+      peer_id: string;
+      display_name: string;
+      channel_id: string | null;
+    }
+  | {
+      type: "voice_audio";
+      peer_id: string;
+      sample_rate: number;
+      pcm_base64: string;
+    }
   | { type: "log"; entry: LogEntryDto };
 
 export type ActiveView =
   | { kind: "broadcast" }
   | { kind: "group"; group_id: string }
   | { kind: "direct"; peer_id: string };
+
+export interface UserSettings {
+  notificationSound: boolean;
+  compactMode: boolean;
+  fontSize: "sm" | "md" | "lg";
+  customAvatarColor: string | null;
+  micDeviceId: string;
+  echoCancellation: boolean;
+  noiseSuppression: boolean;
+  outputVolume: number; // 0..200 (%)
+}
+
+export const DEFAULT_SETTINGS: UserSettings = {
+  notificationSound: true,
+  compactMode: false,
+  fontSize: "md",
+  customAvatarColor: null,
+  micDeviceId: "",
+  echoCancellation: true,
+  noiseSuppression: true,
+  outputVolume: 100,
+};

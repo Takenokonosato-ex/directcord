@@ -6,8 +6,8 @@ use std::fmt;
 use thiserror::Error;
 use uuid::Uuid;
 
-/// Maximum wire frame size: 16 MiB.
-pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+/// Maximum wire frame size: 64 MiB (supports images, short videos, and file transfers).
+pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -34,7 +34,7 @@ impl PeerId {
         hex::encode(self.0)
     }
 
-    /// Short 8-character human-readable prefix (like git short SHA).
+    /// Short 8-character human-readable prefix.
     pub fn short(&self) -> String {
         hex::encode(&self.0[..4])
     }
@@ -123,6 +123,15 @@ pub struct GroupInfo {
     pub members: Vec<PeerId>,
 }
 
+/// Metadata describing a file, image, or video attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+    pub file_id: Uuid,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+}
+
 /// A chat message sent across any scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -133,6 +142,7 @@ pub struct ChatMessage {
     pub scope: ChatScope,
     pub content: String,
     pub reply_to: Option<Uuid>,
+    pub attachment: Option<AttachmentMeta>,
 }
 
 impl ChatMessage {
@@ -151,7 +161,13 @@ impl ChatMessage {
             scope,
             content: content.into(),
             reply_to,
+            attachment: None,
         }
+    }
+
+    pub fn with_attachment(mut self, attachment: AttachmentMeta) -> Self {
+        self.attachment = Some(attachment);
+        self
     }
 }
 
@@ -163,6 +179,10 @@ pub enum PacketPayload {
         quic_port: u16,
     },
     Chat(ChatMessage),
+    FileTransfer {
+        message: ChatMessage,
+        data: Vec<u8>,
+    },
     GroupCreate(GroupInfo),
     GroupJoin {
         group_id: String,
@@ -178,6 +198,9 @@ pub enum PacketPayload {
         message_id: Uuid,
         emoji: String,
         added: bool,
+    },
+    VoiceState {
+        channel_id: Option<String>,
     },
     Ping(u64),
     Pong(u64),
