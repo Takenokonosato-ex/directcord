@@ -3,7 +3,7 @@
 use directcord_net::{NodeConfig, NodeEvent, P2pNode, PeerInfo, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT};
 use directcord_protocol::{ChatMessage, ChatScope, GroupInfo, PeerId};
 use directcord_storage::Storage;
-use directcord_wifidirect::{AutoConnectOutcome, WiFiDirectHost};
+use directcord_wifidirect::{AutoConnectOutcome, DiscoveredRoom, WiFiDirectHost};
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
@@ -102,6 +102,29 @@ struct WifiStatusDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct RoomDto {
+    ssid: String,
+    room_name: String,
+    is_open: bool,
+}
+
+impl From<DiscoveredRoom> for RoomDto {
+    fn from(r: DiscoveredRoom) -> Self {
+        Self {
+            ssid: r.ssid,
+            room_name: r.room_name,
+            is_open: r.is_open,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LogEntryDto {
+    timestamp_ms: i64,
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct InitialStateDto {
     self_peer_id: String,
     self_short_id: String,
@@ -111,6 +134,7 @@ struct InitialStateDto {
     peers: Vec<PeerDto>,
     groups: Vec<GroupDto>,
     messages: Vec<MessageDto>,
+    logs: Vec<LogEntryDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,6 +151,7 @@ enum AppEventDto {
         scope: ScopeDto,
         is_typing: bool,
     },
+    Log { entry: LogEntryDto },
 }
 
 struct AppState {
@@ -134,6 +159,30 @@ struct AppState {
     storage: Arc<Storage>,
     wifi_host: Arc<Mutex<Option<WiFiDirectHost>>>,
     wifi_status: Arc<Mutex<WifiStatusDto>>,
+    logs: Arc<Mutex<Vec<LogEntryDto>>>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn push_log(app: &AppHandle, logs: &Arc<Mutex<Vec<LogEntryDto>>>, message: impl Into<String>) {
+    let entry = LogEntryDto {
+        timestamp_ms: now_ms(),
+        message: message.into(),
+    };
+    {
+        let mut buf = logs.lock().unwrap();
+        buf.push(entry.clone());
+        if buf.len() > 200 {
+            let excess = buf.len() - 200;
+            buf.drain(0..excess);
+        }
+    }
+    let _ = app.emit("directcord://event", AppEventDto::Log { entry });
 }
 
 fn db_path() -> PathBuf {
@@ -160,20 +209,49 @@ fn update_wifi_status(
     let _ = app.emit("directcord://event", AppEventDto::WifiStatus { status });
 }
 
+fn spawn_gateway_retry(app: AppHandle, node: P2pNode, logs: Arc<Mutex<Vec<LogEntryDto>>>) {
+    tauri::async_runtime::spawn(async move {
+        let Ok(go_addr) = format!("192.168.137.1:{DEFAULT_QUIC_PORT}").parse::<SocketAddr>() else {
+            return;
+        };
+        for attempt in 1..=5 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if !node.list_peers().await.is_empty() {
+                return;
+            }
+            push_log(
+                &app,
+                &logs,
+                format!("ホスト既定IP ({go_addr}) へ接続試行 ({attempt}/5)..."),
+            );
+            match node.connect_peer(go_addr).await {
+                Ok(_) => {
+                    push_log(&app, &logs, format!("ホスト ({go_addr}) への直接接続に成功"));
+                    return;
+                }
+                Err(e) => {
+                    push_log(&app, &logs, format!("接続待機中 ({attempt}/5): {e}"));
+                }
+            }
+        }
+    });
+}
+
 fn spawn_auto_wifi_connect(
     app: AppHandle,
     node: P2pNode,
     wifi_host: Arc<Mutex<Option<WiFiDirectHost>>>,
     wifi_status: Arc<Mutex<WifiStatusDto>>,
+    logs: Arc<Mutex<Vec<LogEntryDto>>>,
 ) {
     let tag = node.peer_id().short();
     tauri::async_runtime::spawn(async move {
-        // Stop any existing host before re-scanning
         {
             let mut guard = wifi_host.lock().unwrap();
             *guard = None;
         }
 
+        push_log(&app, &logs, "Wi-Fi Direct 周囲のオープン空間をスキャン開始...");
         update_wifi_status(
             &app,
             &wifi_status,
@@ -185,26 +263,49 @@ fn spawn_auto_wifi_connect(
         );
 
         let result = tokio::task::spawn_blocking(move || {
-            directcord_wifidirect::auto_join_or_host(&tag)
+            let rooms = directcord_wifidirect::scan_rooms()?;
+            if let Some(open_room) = rooms.iter().find(|r| r.is_open) {
+                directcord_wifidirect::connect_open_room(&open_room.ssid)?;
+                return Ok((
+                    rooms.len(),
+                    AutoConnectOutcome::Joined {
+                        ssid: open_room.ssid.clone(),
+                    },
+                ));
+            }
+            let host = WiFiDirectHost::start_open(&tag)?;
+            Ok::<_, anyhow::Error>((rooms.len(), AutoConnectOutcome::Hosting(host)))
         })
         .await;
 
         match result {
-            Ok(Ok(AutoConnectOutcome::Hosting(host))) => {
+            Ok(Ok((found_count, AutoConnectOutcome::Hosting(host)))) => {
                 let ssid = host.info.ssid.clone();
                 let status_str = host.info.status.clone();
                 *wifi_host.lock().unwrap() = Some(host);
+                push_log(
+                    &app,
+                    &logs,
+                    format!(
+                        "周囲スキャン結果: {found_count}件 → 新規ホスト起動: {ssid} (Status: {status_str})"
+                    ),
+                );
                 update_wifi_status(
                     &app,
                     &wifi_status,
                     WifiStatusDto {
                         state: "hosting".into(),
-                        ssid: Some(ssid.clone()),
+                        ssid: Some(ssid),
                         detail: format!("オープン空間ホスト稼働中 ({status_str})"),
                     },
                 );
             }
-            Ok(Ok(AutoConnectOutcome::Joined { ssid })) => {
+            Ok(Ok((found_count, AutoConnectOutcome::Joined { ssid }))) => {
+                push_log(
+                    &app,
+                    &logs,
+                    format!("周囲スキャン結果: {found_count}件 → 既存オープン空間 ({ssid}) へ自動接続"),
+                );
                 update_wifi_status(
                     &app,
                     &wifi_status,
@@ -214,13 +315,10 @@ fn spawn_auto_wifi_connect(
                         detail: "オープン空間へ自動接続済み（パスワード不要）".into(),
                     },
                 );
-                // Fast-path: wait for DHCP IP then proactively dial the standard Windows Wi-Fi Direct GO IP
-                tokio::time::sleep(Duration::from_secs(4)).await;
-                if let Ok(go_addr) = format!("192.168.137.1:{DEFAULT_QUIC_PORT}").parse::<SocketAddr>() {
-                    let _ = node.connect_peer(go_addr).await;
-                }
+                spawn_gateway_retry(app, node, logs);
             }
             Ok(Err(e)) => {
+                push_log(&app, &logs, format!("Wi-Fi Direct エラー: {e}"));
                 update_wifi_status(
                     &app,
                     &wifi_status,
@@ -232,6 +330,7 @@ fn spawn_auto_wifi_connect(
                 );
             }
             Err(e) => {
+                push_log(&app, &logs, format!("内部タスクエラー: {e}"));
                 update_wifi_status(
                     &app,
                     &wifi_status,
@@ -270,6 +369,7 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto
         .map(MessageDto::from)
         .collect();
     let wifi_status = state.wifi_status.lock().unwrap().clone();
+    let logs = state.logs.lock().unwrap().clone();
 
     Ok(InitialStateDto {
         self_peer_id: state.node.peer_id().to_hex(),
@@ -280,6 +380,7 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateDto
         peers,
         groups,
         messages,
+        logs,
     })
 }
 
@@ -290,7 +391,50 @@ async fn auto_connect_wifi(app: AppHandle, state: State<'_, AppState>) -> Result
         state.node.clone(),
         state.wifi_host.clone(),
         state.wifi_status.clone(),
+        state.logs.clone(),
     );
+    Ok(())
+}
+
+#[tauri::command]
+async fn scan_nearby_rooms(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<RoomDto>, String> {
+    push_log(&app, &state.logs, "手動スキャン実行中 (約2.5秒)...");
+    let rooms = tokio::task::spawn_blocking(directcord_wifidirect::scan_rooms)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    push_log(&app, &state.logs, format!("手動スキャン完了: {}件のDirectCord空間を検出", rooms.len()));
+    Ok(rooms.into_iter().map(RoomDto::from).collect())
+}
+
+#[tauri::command]
+async fn join_open_room(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ssid: String,
+) -> Result<(), String> {
+    // Stop hosting if currently hosting
+    {
+        let mut guard = state.wifi_host.lock().unwrap();
+        *guard = None;
+    }
+    push_log(&app, &state.logs, format!("選択した空間 ({ssid}) へ接続中..."));
+    let ssid_clone = ssid.clone();
+    tokio::task::spawn_blocking(move || directcord_wifidirect::connect_open_room(&ssid_clone))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+    update_wifi_status(
+        &app,
+        &state.wifi_status,
+        WifiStatusDto {
+            state: "joined".into(),
+            ssid: Some(ssid),
+            detail: "オープン空間へ接続済み".into(),
+        },
+    );
+    spawn_gateway_retry(app, state.node.clone(), state.logs.clone());
     Ok(())
 }
 
@@ -409,8 +553,9 @@ fn main() {
             let storage = Arc::new(Storage::open(db_path())?);
             let (identity, display_name) = storage.load_or_create_profile(&default_username())?;
             let saved_groups = storage.list_groups().unwrap_or_default();
+            let logs = Arc::new(Mutex::new(Vec::<LogEntryDto>::new()));
 
-            let node = tauri::async_runtime::block_on(async {
+            let (node, used_fallback_port) = tauri::async_runtime::block_on(async {
                 let config = NodeConfig {
                     bind_addr: SocketAddr::V4(SocketAddrV4::new(
                         Ipv4Addr::UNSPECIFIED,
@@ -420,19 +565,35 @@ fn main() {
                     display_name,
                     enable_discovery: true,
                 };
-                // Fallback to ephemeral port if 45679 is already bound (e.g. 2nd instance on same PC)
-                let node = match P2pNode::start(identity.clone(), config.clone()).await {
-                    Ok(n) => n,
+                let (node, fallback_used) = match P2pNode::start(identity.clone(), config.clone()).await {
+                    Ok(n) => (n, false),
                     Err(_) => {
                         let mut fallback = config;
                         fallback.bind_addr =
                             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-                        P2pNode::start(identity, fallback).await?
+                        (P2pNode::start(identity, fallback).await?, true)
                     }
                 };
                 node.seed_groups(saved_groups).await;
-                anyhow::Ok(node)
+                anyhow::Ok((node, fallback_used))
             })?;
+
+            push_log(
+                app.handle(),
+                &logs,
+                format!(
+                    "QUICノード起動: {} (ID: #{})",
+                    node.local_addr(),
+                    node.peer_id().short()
+                ),
+            );
+            if used_fallback_port {
+                push_log(
+                    app.handle(),
+                    &logs,
+                    "注意: ポート45679が使用中のため別ポートで起動しました（directcord-test.exe等が起動中なら閉じてください）",
+                );
+            }
 
             let wifi_host = Arc::new(Mutex::new(None));
             let wifi_status = Arc::new(Mutex::new(WifiStatusDto {
@@ -441,50 +602,73 @@ fn main() {
                 detail: "Wi-Fi Direct 初期化中...".into(),
             }));
 
-            // Forward P2P node events to frontend & persist to SQLite
             let mut rx = node.subscribe();
             let app_handle = app.handle().clone();
             let storage_clone = storage.clone();
+            let logs_clone = logs.clone();
             let local_peer = node.peer_id();
             tauri::async_runtime::spawn(async move {
                 while let Ok(ev) = rx.recv().await {
-                    let dto = match ev {
-                        NodeEvent::PeerConnected(p) => AppEventDto::PeerConnected { peer: p.into() },
-                        NodeEvent::PeerDisconnected(pid) => AppEventDto::PeerDisconnected {
-                            peer_id: pid.to_hex(),
-                        },
+                    match ev {
+                        NodeEvent::PeerConnected(p) => {
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::PeerConnected { peer: p.into() },
+                            );
+                        }
+                        NodeEvent::PeerDisconnected(pid) => {
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::PeerDisconnected {
+                                    peer_id: pid.to_hex(),
+                                },
+                            );
+                        }
                         NodeEvent::MessageReceived(msg) => {
                             let _ = storage_clone.save_message(&msg, local_peer);
-                            AppEventDto::Message {
-                                message: msg.into(),
-                            }
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::Message {
+                                    message: msg.into(),
+                                },
+                            );
                         }
                         NodeEvent::GroupCreated(g) => {
                             let _ = storage_clone.save_group(&g);
-                            AppEventDto::GroupCreated { group: g.into() }
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::GroupCreated { group: g.into() },
+                            );
                         }
                         NodeEvent::Typing {
                             peer_id,
                             display_name,
                             scope,
                             is_typing,
-                        } => AppEventDto::Typing {
-                            peer_id: peer_id.to_hex(),
-                            display_name,
-                            scope: scope.into(),
-                            is_typing,
-                        },
-                    };
-                    let _ = app_handle.emit("directcord://event", dto);
+                        } => {
+                            let _ = app_handle.emit(
+                                "directcord://event",
+                                AppEventDto::Typing {
+                                    peer_id: peer_id.to_hex(),
+                                    display_name,
+                                    scope: scope.into(),
+                                    is_typing,
+                                },
+                            );
+                        }
+                        NodeEvent::Log(msg) => {
+                            push_log(&app_handle, &logs_clone, msg);
+                        }
+                    }
                 }
             });
 
-            // Automatically join nearby open Wi-Fi Direct space or host one (zero password!)
             spawn_auto_wifi_connect(
                 app.handle().clone(),
                 node.clone(),
                 wifi_host.clone(),
                 wifi_status.clone(),
+                logs.clone(),
             );
 
             app.manage(AppState {
@@ -492,12 +676,15 @@ fn main() {
                 storage,
                 wifi_host,
                 wifi_status,
+                logs,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
             auto_connect_wifi,
+            scan_nearby_rooms,
+            join_open_room,
             send_broadcast,
             send_group,
             send_direct,

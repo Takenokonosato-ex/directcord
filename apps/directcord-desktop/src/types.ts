@@ -33,6 +33,17 @@ export interface WifiStatusDto {
   detail: string;
 }
 
+export interface RoomDto {
+  ssid: string;
+  room_name: string;
+  is_open: boolean;
+}
+
+export interface LogEntryDto {
+  timestamp_ms: number;
+  message: string;
+}
+
 export interface InitialStateDto {
   self_peer_id: string;
   self_short_id: string;
@@ -42,6 +53,7 @@ export interface InitialStateDto {
   peers: PeerDto[];
   groups: GroupDto[];
   messages: MessageDto[];
+  logs: LogEntryDto[];
 }
 
 export type AppEventDto =
@@ -56,7 +68,8 @@ export type AppEventDto =
       display_name: string;
       scope: ScopeDto;
       is_typing: boolean;
-    };
+    }
+  | { type: "log"; entry: LogEntryDto };
 
 export type ActiveView =
   | { kind: "broadcast" }

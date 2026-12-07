@@ -15,14 +15,17 @@ import {
   X,
   Link as LinkIcon,
   Check,
+  Terminal,
 } from "lucide-react";
 import type {
   ActiveView,
   AppEventDto,
   GroupDto,
   InitialStateDto,
+  LogEntryDto,
   MessageDto,
   PeerDto,
+  RoomDto,
   WifiStatusDto,
 } from "./types";
 
@@ -48,6 +51,15 @@ function avatarColor(id: string): string {
 function formatTime(ts: number): string {
   const d = new Date(ts);
   return d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+}
+
+function formatLogTime(ts: number): string {
+  const d = new Date(ts);
+  return d.toLocaleTimeString("ja-JP", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 function viewKey(view: ActiveView): string {
@@ -76,6 +88,10 @@ export default function App() {
   const [peers, setPeers] = useState<PeerDto[]>([]);
   const [groups, setGroups] = useState<GroupDto[]>([]);
   const [messages, setMessages] = useState<MessageDto[]>([]);
+  const [logs, setLogs] = useState<LogEntryDto[]>([]);
+  const [nearbyRooms, setNearbyRooms] = useState<RoomDto[]>([]);
+  const [scanningRooms, setScanningRooms] = useState(false);
+
   const [activeView, setActiveView] = useState<ActiveView>({ kind: "broadcast" });
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const [typingUsers, setTypingUsers] = useState<Record<string, string>>({});
@@ -90,11 +106,14 @@ export default function App() {
 
   const [showManualModal, setShowManualModal] = useState(false);
   const [manualAddr, setManualAddr] = useState("192.168.137.1:45679");
+
+  const [showDiagPanel, setShowDiagPanel] = useState(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
   const activeViewRef = useRef<ActiveView>(activeView);
   const selfPeerIdRef = useRef<string>(selfPeerId);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const logBottomRef = useRef<HTMLDivElement | null>(null);
   const typingTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -131,6 +150,7 @@ export default function App() {
         setPeers(state.peers);
         setGroups(state.groups);
         setMessages(state.messages);
+        setLogs(state.logs);
       })
       .catch((err) => {
         showToast(`初期化エラー: ${String(err)}`);
@@ -197,6 +217,9 @@ export default function App() {
           }
           break;
         }
+        case "log":
+          setLogs((prev) => [...prev.slice(-199), payload.entry]);
+          break;
       }
     }).then((fn) => {
       unlisten = fn;
@@ -215,6 +238,12 @@ export default function App() {
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [visibleMessages.length, activeView]);
+
+  useEffect(() => {
+    if (showDiagPanel) {
+      logBottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [logs.length, showDiagPanel]);
 
   const activeHeader = useMemo(() => {
     if (activeView.kind === "broadcast") {
@@ -322,6 +351,27 @@ export default function App() {
     }
   };
 
+  const handleScanRooms = async () => {
+    setScanningRooms(true);
+    try {
+      const rooms = await invoke<RoomDto[]>("scan_nearby_rooms");
+      setNearbyRooms(rooms);
+    } catch (err) {
+      showToast(`スキャンエラー: ${String(err)}`);
+    } finally {
+      setScanningRooms(false);
+    }
+  };
+
+  const handleJoinRoom = async (ssid: string) => {
+    try {
+      await invoke("join_open_room", { ssid });
+      showToast(`${ssid} へ接続を開始しました`);
+    } catch (err) {
+      showToast(`接続エラー: ${String(err)}`);
+    }
+  };
+
   const handleManualConnect = async () => {
     const addr = manualAddr.trim();
     if (!addr) return;
@@ -392,18 +442,31 @@ export default function App() {
           />
         </button>
 
-        <button
-          onClick={() => setShowManualModal(true)}
-          title="手動IP接続（LAN / ループバックテスト用）"
-          className="w-12 h-12 rounded-3xl hover:rounded-2xl bg-dc-bg text-dc-muted hover:bg-dc-hover hover:text-white flex items-center justify-center transition-all duration-150 mt-auto"
-        >
-          <LinkIcon className="w-5 h-5" />
-        </button>
+        <div className="mt-auto flex flex-col gap-2.5 items-center">
+          <button
+            onClick={() => setShowDiagPanel((v) => !v)}
+            title="接続ログ・周辺ルーム診断パネル"
+            className={`w-12 h-12 rounded-3xl hover:rounded-2xl flex items-center justify-center transition-all duration-150 ${
+              showDiagPanel
+                ? "bg-dc-blurple text-white rounded-2xl"
+                : "bg-dc-bg text-dc-muted hover:bg-dc-hover hover:text-white"
+            }`}
+          >
+            <Terminal className="w-5 h-5" />
+          </button>
+
+          <button
+            onClick={() => setShowManualModal(true)}
+            title="手動IP接続（LAN / ループバックテスト用）"
+            className="w-12 h-12 rounded-3xl hover:rounded-2xl bg-dc-bg text-dc-muted hover:bg-dc-hover hover:text-white flex items-center justify-center transition-all duration-150"
+          >
+            <LinkIcon className="w-5 h-5" />
+          </button>
+        </div>
       </div>
 
       {/* 2. Left Channel & DM Sidebar */}
       <div className="w-60 bg-dc-sidebar flex flex-col shrink-0">
-        {/* Space Header & Wi-Fi Direct Status */}
         <div className="h-14 px-4 flex flex-col justify-center border-b border-black/25 shadow-sm">
           <div className="flex items-center justify-between">
             <span className="font-bold text-[15px] text-white tracking-tight">DirectCord</span>
@@ -435,9 +498,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Scrollable Channel List */}
         <div className="flex-1 overflow-y-auto px-2 py-3 space-y-5">
-          {/* Broadcast + Group Channels */}
           <div>
             <div className="flex items-center justify-between px-2 mb-1 text-[11px] font-semibold uppercase tracking-wider text-dc-muted">
               <span>チャンネル</span>
@@ -496,7 +557,6 @@ export default function App() {
             })}
           </div>
 
-          {/* Direct Messages */}
           <div>
             <div className="px-2 mb-1 text-[11px] font-semibold uppercase tracking-wider text-dc-muted">
               ダイレクトメッセージ (1対1)
@@ -548,7 +608,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Bottom Self Profile Panel */}
         <div className="h-[56px] bg-dc-panel px-2.5 flex items-center justify-between border-t border-black/20">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="relative shrink-0">
@@ -584,7 +643,6 @@ export default function App() {
 
       {/* 3. Center Chat Area */}
       <div className="flex-1 flex flex-col min-w-0 bg-dc-bg">
-        {/* Chat Header */}
         <div className="h-14 px-5 flex items-center justify-between border-b border-black/25 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             {activeHeader.icon}
@@ -598,7 +656,6 @@ export default function App() {
           <div className="text-xs text-dc-muted font-mono shrink-0">{listenAddr}</div>
         </div>
 
-        {/* Toast Banner */}
         {statusToast && (
           <div className="mx-4 mt-2 px-3 py-2 rounded bg-dc-blurple/90 text-white text-xs flex items-center justify-between">
             <span>{statusToast}</span>
@@ -608,7 +665,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Messages Feed */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-1 select-text">
           {visibleMessages.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center text-dc-muted">
@@ -679,7 +735,78 @@ export default function App() {
           <div ref={bottomRef} />
         </div>
 
-        {/* Typing Indicator */}
+        {/* Collapsible Diagnostic Log & Nearby Rooms Drawer */}
+        {showDiagPanel && (
+          <div className="h-56 bg-dc-rail border-t border-white/10 flex flex-col shrink-0">
+            <div className="px-4 py-1.5 bg-dc-panel flex items-center justify-between text-xs border-b border-black/30">
+              <div className="flex items-center gap-2 font-semibold text-white">
+                <Terminal className="w-3.5 h-3.5 text-dc-blurple" />
+                <span>接続ログ・周辺ルーム診断</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={handleScanRooms}
+                  disabled={scanningRooms}
+                  className="px-2 py-0.5 rounded bg-dc-blurple hover:bg-dc-blurpleHover disabled:opacity-50 text-white text-[11px]"
+                >
+                  {scanningRooms ? "スキャン中..." : "周辺空間をスキャン"}
+                </button>
+                <button
+                  onClick={() => setShowDiagPanel(false)}
+                  className="text-dc-muted hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 flex min-h-0">
+              {/* Logs */}
+              <div className="flex-1 overflow-y-auto p-2.5 font-mono text-[11px] space-y-1 select-text border-r border-white/10">
+                {logs.map((entry, idx) => (
+                  <div key={idx} className="text-dc-text/90 break-all">
+                    <span className="text-dc-muted mr-2">[{formatLogTime(entry.timestamp_ms)}]</span>
+                    <span>{entry.message}</span>
+                  </div>
+                ))}
+                <div ref={logBottomRef} />
+              </div>
+
+              {/* Nearby Rooms */}
+              <div className="w-60 overflow-y-auto p-2.5 space-y-1.5">
+                <div className="text-[11px] font-semibold text-dc-muted">
+                  検出された周辺空間 ({nearbyRooms.length})
+                </div>
+                {nearbyRooms.length === 0 ? (
+                  <div className="text-[11px] text-dc-muted/70">
+                    「周辺空間をスキャン」を押すと周囲のホスト一覧が表示されます
+                  </div>
+                ) : (
+                  nearbyRooms.map((r) => (
+                    <div
+                      key={r.ssid}
+                      className="p-2 rounded bg-dc-sidebar flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-white truncate">{r.room_name}</div>
+                        <div className="text-[10px] text-dc-muted font-mono truncate">{r.ssid}</div>
+                      </div>
+                      {r.is_open && (
+                        <button
+                          onClick={() => handleJoinRoom(r.ssid)}
+                          className="px-2 py-1 rounded bg-dc-green hover:opacity-90 text-white text-[11px] shrink-0"
+                        >
+                          参加
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="h-5 px-5 text-xs text-dc-muted flex items-center">
           {typingList.length > 0 && (
             <span>
@@ -688,7 +815,6 @@ export default function App() {
           )}
         </div>
 
-        {/* Composer */}
         <div className="px-4 pb-5 pt-1 shrink-0">
           <div className="bg-dc-input rounded-lg flex items-end px-3 py-2 gap-2">
             <textarea
@@ -724,7 +850,6 @@ export default function App() {
         </div>
 
         <div className="flex-1 overflow-y-auto p-2.5 space-y-1">
-          {/* Self */}
           <div className="flex items-center gap-2.5 px-2 py-1.5 rounded-md">
             <div className="relative shrink-0">
               <div
@@ -743,7 +868,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Connected Peers */}
           {peers.map((p) => (
             <button
               key={p.peer_id}

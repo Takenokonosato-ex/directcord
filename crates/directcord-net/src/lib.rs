@@ -7,7 +7,8 @@ use directcord_protocol::{
     WirePacket, MAX_FRAME_SIZE,
 };
 use quinn::{Connection, Endpoint};
-use std::collections::HashMap;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +59,7 @@ pub enum NodeEvent {
         scope: ChatScope,
         is_typing: bool,
     },
+    Log(String),
 }
 
 struct PeerHandle {
@@ -71,6 +73,7 @@ struct NodeInner {
     endpoint: Endpoint,
     local_addr: SocketAddr,
     peers: RwLock<HashMap<PeerId, PeerHandle>>,
+    connecting: RwLock<HashSet<PeerId>>,
     groups: RwLock<HashMap<String, GroupInfo>>,
     events_tx: broadcast::Sender<NodeEvent>,
 }
@@ -97,11 +100,13 @@ impl P2pNode {
             endpoint,
             local_addr,
             peers: RwLock::new(HashMap::new()),
+            connecting: RwLock::new(HashSet::new()),
             groups: RwLock::new(HashMap::new()),
             events_tx,
         });
 
         let node = Self { inner };
+        node.emit_log(format!("QUICノード起動: {local_addr} (ID: {})", node.peer_id()));
         node.spawn_accept_loop();
 
         if config.enable_discovery {
@@ -116,6 +121,10 @@ impl P2pNode {
         Ok(node)
     }
 
+    fn emit_log(&self, msg: impl Into<String>) {
+        let _ = self.inner.events_tx.send(NodeEvent::Log(msg.into()));
+    }
+
     pub fn peer_id(&self) -> PeerId {
         self.inner.identity.peer_id()
     }
@@ -127,7 +136,6 @@ impl P2pNode {
     pub async fn set_display_name(&self, name: impl Into<String>) {
         let new_name = name.into();
         *self.inner.display_name.write().await = new_name.clone();
-        // Re-announce updated display name to connected peers
         if let Ok(hello) = self.inner.identity.sign_packet(PacketPayload::Hello {
             display_name: new_name,
             quic_port: self.inner.local_addr.port(),
@@ -175,7 +183,6 @@ impl P2pNode {
         self.inner.groups.read().await.values().cloned().collect()
     }
 
-    /// Resolve a peer ID by hex prefix (e.g. first 4-8 chars).
     pub async fn find_peer_by_prefix(&self, prefix: &str) -> Option<PeerInfo> {
         let prefix_lower = prefix.to_lowercase();
         self.inner
@@ -189,6 +196,7 @@ impl P2pNode {
 
     /// Explicitly connect to a peer at `addr`.
     pub async fn connect_peer(&self, addr: SocketAddr) -> Result<()> {
+        self.emit_log(format!("QUIC接続試行: {addr}"));
         let connecting = self
             .inner
             .endpoint
@@ -198,11 +206,11 @@ impl P2pNode {
             .await
             .with_context(|| format!("QUIC handshake failed with {addr}"))?;
 
+        self.emit_log(format!("QUICハンドシェイク成功: {addr}"));
         self.handle_connection(conn).await?;
         Ok(())
     }
 
-    /// Send an app-wide broadcast message (#general) to all connected peers.
     pub async fn send_broadcast(&self, content: impl Into<String>) -> Result<ChatMessage> {
         let display_name = self.display_name().await;
         let msg = ChatMessage::new(
@@ -234,7 +242,6 @@ impl P2pNode {
         Ok(msg)
     }
 
-    /// Send a 1-on-1 Direct Message to a specific peer.
     pub async fn send_direct(
         &self,
         target: PeerId,
@@ -265,7 +272,6 @@ impl P2pNode {
         Ok(msg)
     }
 
-    /// Create a group chat and notify its members.
     pub async fn create_group(
         &self,
         name: impl Into<String>,
@@ -309,7 +315,6 @@ impl P2pNode {
         Ok(group)
     }
 
-    /// Send a message strictly to members of a group.
     pub async fn send_group(
         &self,
         group_id: &str,
@@ -356,7 +361,6 @@ impl P2pNode {
         Ok(msg)
     }
 
-    /// Broadcast typing indicator for a given scope.
     pub async fn send_typing(&self, scope: ChatScope, is_typing: bool) -> Result<()> {
         let packet = self
             .inner
@@ -394,6 +398,7 @@ impl P2pNode {
                 tokio::spawn(async move {
                     match incoming.await {
                         Ok(conn) => {
+                            node_clone.emit_log(format!("QUIC着信接続: {}", conn.remote_address()));
                             if let Err(e) = node_clone.handle_connection(conn).await {
                                 debug!("connection handler ended: {e}");
                             }
@@ -449,7 +454,7 @@ impl P2pNode {
                                 remote_peer_id = Some(peer_id);
                                 let info = PeerInfo {
                                     peer_id,
-                                    display_name,
+                                    display_name: display_name.clone(),
                                     addr: conn.remote_address(),
                                     connected_at_ms: Utc::now().timestamp_millis(),
                                 };
@@ -463,6 +468,13 @@ impl P2pNode {
                                         },
                                     );
                                 }
+                                node.inner.connecting.write().await.remove(&peer_id);
+                                node.emit_log(format!(
+                                    "ピア接続確立: {} (#{}) @ {}",
+                                    display_name,
+                                    peer_id.short(),
+                                    conn.remote_address()
+                                ));
                                 let _ = node
                                     .inner
                                     .events_tx
@@ -522,6 +534,7 @@ impl P2pNode {
             if let Some(pid) = remote_peer_id {
                 let removed = node.inner.peers.write().await.remove(&pid).is_some();
                 if removed {
+                    node.emit_log(format!("ピア切断: #{}", pid.short()));
                     let _ = node.inner.events_tx.send(NodeEvent::PeerDisconnected(pid));
                 }
             }
@@ -534,24 +547,26 @@ impl P2pNode {
         let node = self.clone();
         tokio::spawn(async move {
             let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, discovery_port));
-            let socket = match UdpSocket::bind(bind_addr).await {
-                Ok(s) => s,
+            let socket = match bind_reusable_udp(bind_addr) {
+                Ok(s) => {
+                    node.emit_log(format!("UDP自動発見リスナー起動: 0.0.0.0:{discovery_port}"));
+                    Arc::new(s)
+                }
                 Err(e) => {
-                    warn!("UDP discovery bind failed on {bind_addr} (continuing without auto-discovery): {e}");
+                    node.emit_log(format!("UDP自動発見バインド失敗 ({bind_addr}): {e}"));
+                    warn!("UDP discovery bind failed on {bind_addr}: {e}");
                     return;
                 }
             };
-            if let Err(e) = socket.set_broadcast(true) {
-                warn!("failed to enable UDP broadcast: {e}");
-            }
 
-            let socket = Arc::new(socket);
-
+            // Sender task: broadcast to both global broadcast AND Windows Wi-Fi Direct subnet (192.168.137.255)
             let tx_sock = socket.clone();
             let tx_node = node.clone();
             tokio::spawn(async move {
-                let bcast_addr =
-                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, discovery_port));
+                let targets = [
+                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, discovery_port)),
+                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 137, 255), discovery_port)),
+                ];
                 let mut interval = tokio::time::interval(Duration::from_secs(2));
                 loop {
                     interval.tick().await;
@@ -562,11 +577,14 @@ impl P2pNode {
                         tx_node.local_addr().port(),
                     );
                     if let Ok(bytes) = beacon.encode() {
-                        let _ = tx_sock.send_to(&bytes, bcast_addr).await;
+                        for dst in targets {
+                            let _ = tx_sock.send_to(&bytes, dst).await;
+                        }
                     }
                 }
             });
 
+            // Receiver loop
             let mut buf = [0u8; 1024];
             loop {
                 let Ok((n, src)) = socket.recv_from(&mut buf).await else {
@@ -579,23 +597,43 @@ impl P2pNode {
                     continue;
                 }
 
-                let already_connected = node.inner.peers.read().await.contains_key(&beacon.peer_id);
-                if already_connected {
+                if node.inner.peers.read().await.contains_key(&beacon.peer_id) {
+                    continue;
+                }
+                if !node.inner.connecting.write().await.insert(beacon.peer_id) {
                     continue;
                 }
 
-                if node.peer_id() < beacon.peer_id {
-                    let target = SocketAddr::new(src.ip(), beacon.quic_port);
-                    let node_clone = node.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = node_clone.connect_peer(target).await {
-                            debug!("auto-connect to {target} failed: {e}");
-                        }
-                    });
-                }
+                let target = SocketAddr::new(src.ip(), beacon.quic_port);
+                node.emit_log(format!(
+                    "ビーコン検出: {} (#{}) @ {target} → 自動接続中",
+                    beacon.display_name,
+                    beacon.peer_id.short()
+                ));
+
+                let node_clone = node.clone();
+                let pid = beacon.peer_id;
+                tokio::spawn(async move {
+                    if let Err(e) = node_clone.connect_peer(target).await {
+                        node_clone.emit_log(format!("自動接続失敗 ({target}): {e}"));
+                    }
+                    // Allow retry after short cooldown if still not connected
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    node_clone.inner.connecting.write().await.remove(&pid);
+                });
             }
         });
     }
+}
+
+fn bind_reusable_udp(addr: SocketAddr) -> Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_broadcast(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    Ok(UdpSocket::from_std(std_sock)?)
 }
 
 async fn send_packet(conn: &Connection, packet: &WirePacket) -> Result<()> {
