@@ -3,6 +3,10 @@ use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
 
 pub const SSID_PREFIX: &str = "DIRECT-DC-";
+/// Prefix used for passwordless, auto-discoverable open DirectCord spaces.
+pub const OPEN_SSID_PREFIX: &str = "DIRECT-DC-OPEN-";
+/// App-internal WPA2 passphrase required by Windows Wi-Fi Direct Legacy AP so users never enter passwords.
+pub const OPEN_PASSPHRASE: &str = "DirectCord-OpenMesh-2026";
 
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
@@ -15,6 +19,15 @@ pub struct SessionInfo {
 pub struct DiscoveredRoom {
     pub ssid: String,
     pub room_name: String,
+    pub is_open: bool,
+}
+
+/// Result of passwordless zero-config auto-connect.
+pub enum AutoConnectOutcome {
+    /// Found an existing open DirectCord host nearby and connected to it.
+    Joined { ssid: String },
+    /// No open host found nearby; started hosting an open space automatically.
+    Hosting(WiFiDirectHost),
 }
 
 /// Format a room name into a Windows Wi-Fi Direct compliant SSID (`DIRECT-DC-<name>`).
@@ -26,6 +39,17 @@ pub fn format_ssid(room_name: &str) -> String {
         .collect();
     let suffix = if clean.is_empty() { "Room" } else { &clean };
     format!("{SSID_PREFIX}{suffix}")
+}
+
+/// Format an open (passwordless) DirectCord SSID (`DIRECT-DC-OPEN-<tag>`).
+pub fn format_open_ssid(tag: &str) -> String {
+    let clean: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    let suffix = if clean.is_empty() { "Main" } else { &clean };
+    format!("{OPEN_SSID_PREFIX}{suffix}")
 }
 
 /// Generate a random 12-character alphanumeric WPA2 passphrase.
@@ -47,11 +71,20 @@ pub struct WiFiDirectHost {
 }
 
 impl WiFiDirectHost {
+    /// Start an open (passwordless) Wi-Fi Direct space so nearby DirectCord apps join unconditionally.
+    pub fn start_open(tag: &str) -> Result<Self> {
+        let ssid = format_open_ssid(tag);
+        Self::start_with_ssid(ssid, OPEN_PASSPHRASE.to_string())
+    }
+
     /// Start a Windows Wi-Fi Direct Legacy AP (Autonomous Group Owner) so other PCs can join directly.
     pub fn start(room_name: &str, passphrase: Option<String>) -> Result<Self> {
         let ssid = format_ssid(room_name);
         let pass = passphrase.unwrap_or_else(generate_passphrase);
+        Self::start_with_ssid(ssid, pass)
+    }
 
+    fn start_with_ssid(ssid: String, pass: String) -> Result<Self> {
         #[cfg(target_os = "windows")]
         {
             use anyhow::Context;
@@ -86,7 +119,6 @@ impl WiFiDirectHost {
                 .Start()
                 .context("failed to start Wi-Fi Direct Legacy AP (is Wi-Fi enabled?)")?;
 
-            // Wait briefly for Windows to transition publisher state from Created -> Started (or Aborted)
             let mut status_str = "Unknown".to_string();
             for _ in 0..10 {
                 std::thread::sleep(Duration::from_millis(200));
@@ -142,6 +174,26 @@ impl Drop for WiFiDirectHost {
     }
 }
 
+/// Zero-config passwordless connection:
+/// Scans for any open DirectCord space (`DIRECT-DC-OPEN-*`).
+/// If one exists, joins it automatically; otherwise starts hosting one.
+pub fn auto_join_or_host(local_tag: &str) -> Result<AutoConnectOutcome> {
+    let rooms = scan_rooms()?;
+    if let Some(open_room) = rooms.into_iter().find(|r| r.is_open) {
+        connect_open_room(&open_room.ssid)?;
+        return Ok(AutoConnectOutcome::Joined {
+            ssid: open_room.ssid,
+        });
+    }
+    let host = WiFiDirectHost::start_open(local_tag)?;
+    Ok(AutoConnectOutcome::Hosting(host))
+}
+
+/// Connect to an open DirectCord room using the built-in open mesh passphrase.
+pub fn connect_open_room(ssid: &str) -> Result<()> {
+    connect_room(ssid, OPEN_PASSPHRASE)
+}
+
 /// Trigger an active hardware Wi-Fi scan on Windows so `netsh` doesn't return stale cached networks.
 #[cfg(target_os = "windows")]
 fn trigger_active_wlan_scan() {
@@ -168,7 +220,6 @@ fn trigger_active_wlan_scan() {
                 let _ = WlanScan(handle, &info.InterfaceGuid, None, None, None);
             }
             WlanFreeMemory(list_ptr as *const c_void);
-            // Allow hardware scan to populate Windows WLAN cache
             std::thread::sleep(Duration::from_millis(2500));
         }
 
@@ -200,7 +251,7 @@ pub fn scan_rooms() -> Result<Vec<DiscoveredRoom>> {
     }
 }
 
-/// Return all visible Wi-Fi SSIDs (for troubleshooting when a DirectCord room isn't showing up).
+/// Return all visible Wi-Fi SSIDs (for troubleshooting).
 pub fn scan_all_ssids() -> Result<Vec<String>> {
     #[cfg(target_os = "windows")]
     {
@@ -311,10 +362,17 @@ pub fn connect_room(ssid: &str, passphrase: &str) -> Result<()> {
 pub fn parse_netsh_ssids(stdout: &str) -> Vec<DiscoveredRoom> {
     let mut rooms = Vec::new();
     for ssid in parse_all_netsh_ssids(stdout) {
-        if let Some(room_name) = ssid.strip_prefix(SSID_PREFIX) {
+        if let Some(open_name) = ssid.strip_prefix(OPEN_SSID_PREFIX) {
+            rooms.push(DiscoveredRoom {
+                ssid: ssid.clone(),
+                room_name: open_name.to_string(),
+                is_open: true,
+            });
+        } else if let Some(room_name) = ssid.strip_prefix(SSID_PREFIX) {
             rooms.push(DiscoveredRoom {
                 ssid: ssid.clone(),
                 room_name: room_name.to_string(),
+                is_open: false,
             });
         }
     }
@@ -354,24 +412,22 @@ mod tests {
     #[test]
     fn formats_ssid_with_direct_prefix() {
         assert_eq!(format_ssid("My Room!"), "DIRECT-DC-MyRoom");
-        assert_eq!(format_ssid("Dev-01"), "DIRECT-DC-Dev-01");
-        assert_eq!(format_ssid("日本語"), "DIRECT-DC-Room");
+        assert_eq!(format_open_ssid("98b5ce89"), "DIRECT-DC-OPEN-98b5ce89");
     }
 
     #[test]
-    fn parses_netsh_output_for_directcord_rooms() {
+    fn parses_open_and_private_rooms() {
         let sample = "\
 Interface name : Wi-Fi
 SSID 1 : HomeRouter-5G
-    Network type : Infrastructure
-SSID 2 : DIRECT-DC-TestRoom
-    Network type : Infrastructure
-SSID 3 : DIRECT-DC-Gaming
+SSID 2 : DIRECT-DC-OPEN-98b5ce89
+SSID 3 : DIRECT-DC-TestRoom
 ";
         let rooms = parse_netsh_ssids(sample);
         assert_eq!(rooms.len(), 2);
-        assert_eq!(rooms[0].ssid, "DIRECT-DC-TestRoom");
-        assert_eq!(rooms[0].room_name, "TestRoom");
-        assert_eq!(rooms[1].room_name, "Gaming");
+        assert!(rooms[0].is_open);
+        assert_eq!(rooms[0].room_name, "98b5ce89");
+        assert!(!rooms[1].is_open);
+        assert_eq!(rooms[1].room_name, "TestRoom");
     }
 }

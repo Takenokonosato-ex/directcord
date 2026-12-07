@@ -16,6 +16,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
         run: cargo test --workspace
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build Desktop Frontend (TypeScript + Vite)
+        working-directory: apps/directcord-desktop
+        run: |
+          npm install
+          npm run build
 
   windows-build:
     runs-on: windows-latest
@@ -23,12 +31,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
       - name: Run workspace tests on Windows
         run: cargo test --workspace
       - name: Build Windows CLI test binary
         run: cargo build --release -p directcord-cli-test
+      - name: Build Desktop Frontend (React + Tailwind)
+        working-directory: apps/directcord-desktop
+        run: |
+          npm install
+          npm run build
+      - name: Build DirectCord Desktop App (Tauri v2 Windows .exe)
+        working-directory: apps/directcord-desktop/src-tauri
+        run: cargo build --release
       - name: Upload directcord-test.exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: directcord-test-windows-x64
           path: target/release/directcord-test.exe
+      - name: Upload DirectCord Desktop App (.exe) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: directcord-desktop-windows-x64
+          path: apps/directcord-desktop/src-tauri/target/release/directcord.exe

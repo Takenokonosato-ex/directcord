@@ -67,7 +67,7 @@ struct PeerHandle {
 
 struct NodeInner {
     identity: Identity,
-    display_name: String,
+    display_name: RwLock<String>,
     endpoint: Endpoint,
     local_addr: SocketAddr,
     peers: RwLock<HashMap<PeerId, PeerHandle>>,
@@ -93,7 +93,7 @@ impl P2pNode {
 
         let inner = Arc::new(NodeInner {
             identity,
-            display_name: config.display_name,
+            display_name: RwLock::new(config.display_name),
             endpoint,
             local_addr,
             peers: RwLock::new(HashMap::new()),
@@ -120,8 +120,30 @@ impl P2pNode {
         self.inner.identity.peer_id()
     }
 
-    pub fn display_name(&self) -> &str {
-        &self.inner.display_name
+    pub async fn display_name(&self) -> String {
+        self.inner.display_name.read().await.clone()
+    }
+
+    pub async fn set_display_name(&self, name: impl Into<String>) {
+        let new_name = name.into();
+        *self.inner.display_name.write().await = new_name.clone();
+        // Re-announce updated display name to connected peers
+        if let Ok(hello) = self.inner.identity.sign_packet(PacketPayload::Hello {
+            display_name: new_name,
+            quic_port: self.inner.local_addr.port(),
+        }) {
+            let conns: Vec<Connection> = self
+                .inner
+                .peers
+                .read()
+                .await
+                .values()
+                .map(|h| h.conn.clone())
+                .collect();
+            for conn in conns {
+                let _ = send_packet(&conn, &hello).await;
+            }
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -130,6 +152,13 @@ impl P2pNode {
 
     pub fn subscribe(&self) -> broadcast::Receiver<NodeEvent> {
         self.inner.events_tx.subscribe()
+    }
+
+    pub async fn seed_groups(&self, groups: Vec<GroupInfo>) {
+        let mut map = self.inner.groups.write().await;
+        for g in groups {
+            map.insert(g.id.clone(), g);
+        }
     }
 
     pub async fn list_peers(&self) -> Vec<PeerInfo> {
@@ -175,9 +204,10 @@ impl P2pNode {
 
     /// Send an app-wide broadcast message (#general) to all connected peers.
     pub async fn send_broadcast(&self, content: impl Into<String>) -> Result<ChatMessage> {
+        let display_name = self.display_name().await;
         let msg = ChatMessage::new(
             self.peer_id(),
-            self.display_name(),
+            display_name,
             ChatScope::Broadcast,
             content,
             None,
@@ -219,9 +249,10 @@ impl P2pNode {
             .map(|h| h.conn.clone())
             .ok_or_else(|| anyhow!("peer {target} is not connected"))?;
 
+        let display_name = self.display_name().await;
         let msg = ChatMessage::new(
             self.peer_id(),
-            self.display_name(),
+            display_name,
             ChatScope::Direct { target },
             content,
             None,
@@ -293,9 +324,10 @@ impl P2pNode {
             .map(|g| g.members.clone())
             .ok_or_else(|| anyhow!("group '{group_id}' not found"))?;
 
+        let display_name = self.display_name().await;
         let msg = ChatMessage::new(
             self.peer_id(),
-            self.display_name(),
+            display_name,
             ChatScope::Group {
                 group_id: group_id.to_string(),
             },
@@ -324,6 +356,32 @@ impl P2pNode {
         Ok(msg)
     }
 
+    /// Broadcast typing indicator for a given scope.
+    pub async fn send_typing(&self, scope: ChatScope, is_typing: bool) -> Result<()> {
+        let packet = self
+            .inner
+            .identity
+            .sign_packet(PacketPayload::Typing {
+                scope: scope.clone(),
+                is_typing,
+            })?;
+
+        let conns: Vec<Connection> = {
+            let peers = self.inner.peers.read().await;
+            match scope {
+                ChatScope::Direct { target } => {
+                    peers.get(&target).map(|h| h.conn.clone()).into_iter().collect()
+                }
+                _ => peers.values().map(|h| h.conn.clone()).collect(),
+            }
+        };
+
+        for conn in conns {
+            let _ = send_packet(&conn, &packet).await;
+        }
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
         self.inner.endpoint.close(0u32.into(), b"shutdown");
     }
@@ -348,9 +406,9 @@ impl P2pNode {
     }
 
     async fn handle_connection(&self, conn: Connection) -> Result<()> {
-        // Send Hello immediately so remote peer learns our PeerId and display_name.
+        let display_name = self.display_name().await;
         let hello = self.inner.identity.sign_packet(PacketPayload::Hello {
-            display_name: self.inner.display_name.clone(),
+            display_name,
             quic_port: self.inner.local_addr.port(),
         })?;
         send_packet(&conn, &hello).await?;
@@ -395,9 +453,8 @@ impl P2pNode {
                                     addr: conn.remote_address(),
                                     connected_at_ms: Utc::now().timestamp_millis(),
                                 };
-                                let is_new = {
+                                {
                                     let mut peers = node.inner.peers.write().await;
-                                    let existed = peers.contains_key(&peer_id);
                                     peers.insert(
                                         peer_id,
                                         PeerHandle {
@@ -405,14 +462,11 @@ impl P2pNode {
                                             conn: conn.clone(),
                                         },
                                     );
-                                    !existed
-                                };
-                                if is_new {
-                                    let _ = node
-                                        .inner
-                                        .events_tx
-                                        .send(NodeEvent::PeerConnected(info));
                                 }
+                                let _ = node
+                                    .inner
+                                    .events_tx
+                                    .send(NodeEvent::PeerConnected(info));
                             }
                             PacketPayload::Chat(msg) => {
                                 if msg.sender != packet.sender {
@@ -493,26 +547,26 @@ impl P2pNode {
 
             let socket = Arc::new(socket);
 
-            // Sender task: broadcast beacon every 2 seconds
             let tx_sock = socket.clone();
             let tx_node = node.clone();
             tokio::spawn(async move {
                 let bcast_addr =
                     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, discovery_port));
-                let beacon = DiscoveryBeacon::new(
-                    tx_node.peer_id(),
-                    tx_node.display_name(),
-                    tx_node.local_addr().port(),
-                );
-                let Ok(bytes) = beacon.encode() else { return };
                 let mut interval = tokio::time::interval(Duration::from_secs(2));
                 loop {
                     interval.tick().await;
-                    let _ = tx_sock.send_to(&bytes, bcast_addr).await;
+                    let display_name = tx_node.display_name().await;
+                    let beacon = DiscoveryBeacon::new(
+                        tx_node.peer_id(),
+                        display_name,
+                        tx_node.local_addr().port(),
+                    );
+                    if let Ok(bytes) = beacon.encode() {
+                        let _ = tx_sock.send_to(&bytes, bcast_addr).await;
+                    }
                 }
             });
 
-            // Receiver loop
             let mut buf = [0u8; 1024];
             loop {
                 let Ok((n, src)) = socket.recv_from(&mut buf).await else {
@@ -530,7 +584,6 @@ impl P2pNode {
                     continue;
                 }
 
-                // Deterministic tie-breaker so only one side initiates connection simultaneously
                 if node.peer_id() < beacon.peer_id {
                     let target = SocketAddr::new(src.ip(), beacon.quic_port);
                     let node_clone = node.clone();

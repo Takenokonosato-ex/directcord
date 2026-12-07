@@ -2,14 +2,14 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use directcord_net::{NodeConfig, NodeEvent, P2pNode, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT};
 use directcord_protocol::{ChatScope, Identity};
-use directcord_wifidirect::WiFiDirectHost;
+use directcord_wifidirect::{AutoConnectOutcome, WiFiDirectHost};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "directcord-test", about = "DirectCord Milestone 1 Wi-Fi Direct + QUIC 疎通テストCLI")]
+#[command(name = "directcord-test", about = "DirectCord Wi-Fi Direct + QUIC 疎通テストCLI")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -17,6 +17,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// パスワード不要で自動スキャン→参加（周囲に無ければ自動でホスト起動）
+    Auto {
+        #[arg(long, default_value = "User")]
+        name: String,
+        #[arg(long, default_value_t = DEFAULT_QUIC_PORT)]
+        port: u16,
+    },
     /// ルームホストとして起動（Wi-Fi Direct Legacy AP + QUICノード）
     Host {
         #[arg(long, default_value = "Host")]
@@ -27,13 +34,11 @@ enum Commands {
         pass: Option<String>,
         #[arg(long, default_value_t = DEFAULT_QUIC_PORT)]
         port: u16,
-        /// Wi-Fi Directを使わずLAN/ローカルテストのみ実行
         #[arg(long)]
         no_wifi_direct: bool,
     },
     /// 周囲の DirectCord Wi-Fi Direct ルームをスキャン
     Scan {
-        /// デバッグ用：すべての検出SSIDを表示
         #[arg(long)]
         all: bool,
     },
@@ -47,10 +52,8 @@ enum Commands {
         pass: Option<String>,
         #[arg(long, default_value_t = DEFAULT_QUIC_PORT)]
         port: u16,
-        /// 手動で接続先IP:Portを指定（ローカルテストやUDPブロック環境向け）
         #[arg(long)]
         connect: Option<SocketAddr>,
-        /// Wi-Fi Direct接続をスキップ（LAN/ローカルテスト用）
         #[arg(long)]
         no_wifi_direct: bool,
     },
@@ -67,6 +70,30 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Auto { name, port } => {
+            let identity = Identity::generate();
+            println!("周囲のオープン空間を検索中（パスワード不要）...");
+            let _host_guard = match directcord_wifidirect::auto_join_or_host(&identity.peer_id().short())? {
+                AutoConnectOutcome::Joined { ssid } => {
+                    println!("既存のオープン空間 ({ssid}) へ自動接続しました。IP割り当て待機中...");
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    None
+                }
+                AutoConnectOutcome::Hosting(host) => {
+                    println!("周囲にホストが無かったため、オープン空間 ({}) を自動開設しました", host.info.ssid);
+                    Some(host)
+                }
+            };
+
+            let config = NodeConfig {
+                bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)),
+                discovery_port: DEFAULT_DISCOVERY_PORT,
+                display_name: name,
+                enable_discovery: true,
+            };
+            let node = P2pNode::start(identity, config).await?;
+            run_interactive(node, None).await?;
+        }
         Commands::Scan { all } => {
             println!("周囲の Wi-Fi をアクティブスキャン中 (約2.5秒)...");
             if all {
@@ -82,7 +109,8 @@ async fn main() -> Result<()> {
                     println!("ヒント: `directcord-test.exe scan --all` で周囲のSSID一覧を確認できます。");
                 } else {
                     for r in rooms {
-                        println!("  - ルーム名: {} (SSID: {})", r.room_name, r.ssid);
+                        let kind = if r.is_open { "オープン/パス不要" } else { "カスタム" };
+                        println!("  - ルーム名: {} (SSID: {}, {})", r.room_name, r.ssid, kind);
                     }
                 }
             }
@@ -128,11 +156,16 @@ async fn main() -> Result<()> {
                 let ssid = ssid.ok_or_else(|| {
                     anyhow::anyhow!("--ssid を指定してください（ローカルテストなら --no-wifi-direct）")
                 })?;
-                let pass = pass.ok_or_else(|| {
-                    anyhow::anyhow!("--pass を指定してください（ホスト画面に表示されたPassphrase）")
-                })?;
-                println!("Wi-Fi Direct AP ({ssid}) へ接続中...");
-                directcord_wifidirect::connect_room(&ssid, &pass)?;
+                if ssid.starts_with(directcord_wifidirect::OPEN_SSID_PREFIX) && pass.is_none() {
+                    println!("オープン空間 ({ssid}) へパスワード不要で接続中...");
+                    directcord_wifidirect::connect_open_room(&ssid)?;
+                } else {
+                    let pass = pass.ok_or_else(|| {
+                        anyhow::anyhow!("--pass を指定してください（ホスト画面に表示されたPassphrase）")
+                    })?;
+                    println!("Wi-Fi Direct AP ({ssid}) へ接続中...");
+                    directcord_wifidirect::connect_room(&ssid, &pass)?;
+                }
                 println!("接続コマンドを送信しました。IP割り当てを待機中 (4秒)...");
                 tokio::time::sleep(Duration::from_secs(4)).await;
             }
@@ -154,7 +187,7 @@ async fn main() -> Result<()> {
 async fn run_interactive(node: P2pNode, initial_connect: Option<SocketAddr>) -> Result<()> {
     println!(
         "DirectCord ノード起動完了: {} [ID: {}] (Listen: {})",
-        node.display_name(),
+        node.display_name().await,
         node.peer_id(),
         node.local_addr()
     );
