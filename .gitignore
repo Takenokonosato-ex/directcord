@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.pdb
+*.exe
+.DS_Store
+.env
+*.db
+*.db-shm
+*.db-wal
+node_modules/
+dist/
