@@ -4,6 +4,7 @@ import type { MessageDto } from "../types";
 import { MarkdownText } from "./MarkdownText";
 import { AttachmentView } from "./AttachmentView";
 import { avatarColor, formatFullTime, formatTime, initial, messagePreview } from "../utils/format";
+import { decodeMentions, mentionsPeer } from "../utils/mentions";
 
 export const QUICK_EMOJIS = ["👍", "❤️", "😂", "🔥", "👀", "🎉", "😮", "🙏"];
 
@@ -49,6 +50,7 @@ export const MessageItem = React.memo(function MessageItem(props: Props) {
     isEditing,
   } = props;
   const isSelf = msg.sender_id === selfPeerId;
+  const mentionsMe = !isSelf && mentionsPeer(msg.content, selfPeerId);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [showAllEmojis, setShowAllEmojis] = useState(false);
   const reactionEntries = Object.entries(reactions || {});
@@ -65,7 +67,11 @@ export const MessageItem = React.memo(function MessageItem(props: Props) {
     <div
       id={`msg-${msg.id}`}
       className={`group relative flex gap-3.5 px-2 py-0.5 rounded transition-colors duration-150 ${
-        isEditing ? "bg-dc-blurple/10" : "hover:bg-black/10"
+        isEditing
+          ? "bg-dc-blurple/10"
+          : mentionsMe
+          ? "bg-dc-yellow/[0.08] hover:bg-dc-yellow/[0.12] shadow-[inset_2px_0_0_#f0b232]"
+          : "hover:bg-black/10"
       } ${compact ? "" : "mt-3 pt-1"} ${isNew ? "animate-msg-in" : ""} ${
         isFlashing ? "animate-highlight" : ""
       }`}
@@ -100,7 +106,7 @@ export const MessageItem = React.memo(function MessageItem(props: Props) {
             <Reply className="w-4 h-4" />
           </ToolbarButton>
           {msg.content && (
-            <ToolbarButton title="テキストをコピー" onClick={() => props.onCopy(msg.content)}>
+            <ToolbarButton title="テキストをコピー" onClick={() => props.onCopy(decodeMentions(msg.content, peerNames))}>
               <Copy className="w-4 h-4" />
             </ToolbarButton>
           )}
@@ -156,7 +162,7 @@ export const MessageItem = React.memo(function MessageItem(props: Props) {
             {repliedMsg ? (
               <>
                 <span className="font-medium text-dc-text">{repliedMsg.sender_name}:</span>
-                <span className="truncate">{messagePreview(repliedMsg)}</span>
+                <span className="truncate">{messagePreview(repliedMsg, peerNames)}</span>
               </>
             ) : (
               <span className="italic">元のメッセージは削除されたか、読み込まれていません</span>
@@ -180,7 +186,7 @@ export const MessageItem = React.memo(function MessageItem(props: Props) {
 
         {isEditing ? (
           <EditBox
-            initial={msg.content}
+            initial={decodeMentions(msg.content, peerNames)}
             onCancel={props.onCancelEdit}
             onSave={(content) => props.onSaveEdit(msg, content)}
           />

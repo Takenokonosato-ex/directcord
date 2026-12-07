@@ -1,5 +1,15 @@
-import React from "react";
+import React, { createContext, useContext } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { EVERYONE_ID, mentionLabel } from "../utils/mentions";
+
+/** Names used to render `<@peer>` mention tokens, and who "me" is for highlighting. */
+export interface MentionInfo {
+  names: Record<string, string>;
+  selfId: string;
+  onMentionClick?: (peerId: string) => void;
+}
+
+export const MentionContext = createContext<MentionInfo>({ names: {}, selfId: "" });
 
 interface Props {
   text: string;
@@ -13,6 +23,7 @@ interface Props {
  * Links open in the system browser via a validated Tauri command.
  */
 export const MarkdownText = React.memo(function MarkdownText({ text, highlight }: Props) {
+  const mentions = useContext(MentionContext);
   if (!text) return null;
 
   const segments = text.split(/(```[\s\S]*?```)/g);
@@ -31,26 +42,26 @@ export const MarkdownText = React.memo(function MarkdownText({ text, highlight }
             </pre>
           );
         }
-        return <React.Fragment key={idx}>{renderLines(seg, highlight)}</React.Fragment>;
+        return <React.Fragment key={idx}>{renderLines(seg, mentions, highlight)}</React.Fragment>;
       })}
     </div>
   );
 });
 
-function renderLines(input: string, highlight?: string): React.ReactNode[] {
+function renderLines(input: string, mentions: MentionInfo, highlight?: string): React.ReactNode[] {
   const lines = input.split("\n");
   return lines.map((line, idx) => {
     const isLast = idx === lines.length - 1;
     if (line.startsWith("> ")) {
       return (
         <div key={idx} className="pl-2.5 my-0.5 border-l-4 border-white/20 text-dc-text/90">
-          {renderInline(line.slice(2), highlight)}
+          {renderInline(line.slice(2), mentions, highlight)}
         </div>
       );
     }
     return (
       <React.Fragment key={idx}>
-        {renderInline(line, highlight)}
+        {renderInline(line, mentions, highlight)}
         {!isLast && "\n"}
       </React.Fragment>
     );
@@ -62,12 +73,34 @@ function openLink(e: React.MouseEvent, url: string) {
   invoke("open_external_url", { url }).catch(() => {});
 }
 
-function renderInline(input: string, highlight?: string): React.ReactNode[] {
-  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\s][^*]*\*|https?:\/\/[^\s<>"']+)/g;
+function renderInline(input: string, mentions: MentionInfo, highlight?: string): React.ReactNode[] {
+  const tokenRegex =
+    /(`[^`]+`|<@(?:[0-9a-f]{64}|everyone)>|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\s][^*]*\*|https?:\/\/[^\s<>"']+)/g;
   const parts = input.split(tokenRegex);
 
   return parts.map((part, idx) => {
     if (!part) return null;
+    const mention = /^<@([0-9a-f]{64}|everyone)>$/.exec(part);
+    if (mention) {
+      const id = mention[1];
+      const isSelf = id === mentions.selfId || id === EVERYONE_ID;
+      const clickable = id !== EVERYONE_ID && id !== mentions.selfId && !!mentions.onMentionClick;
+      return (
+        <span
+          key={idx}
+          role={clickable ? "button" : undefined}
+          onClick={clickable ? () => mentions.onMentionClick?.(id) : undefined}
+          title={clickable ? "クリックでDMを開く" : undefined}
+          className={`px-1 rounded font-medium transition-colors ${
+            isSelf
+              ? "bg-dc-yellow/25 text-dc-yellow"
+              : "bg-dc-blurple/25 text-[#c9cdfb] hover:bg-dc-blurple hover:text-white"
+          } ${clickable ? "cursor-pointer" : ""}`}
+        >
+          @{mentionLabel(id, mentions.names)}
+        </span>
+      );
+    }
     if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
       return (
         <code

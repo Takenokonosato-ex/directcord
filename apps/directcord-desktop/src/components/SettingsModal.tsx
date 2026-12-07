@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Bell,
   Copy,
+  LogOut,
   Mic,
   Palette,
   RefreshCw,
@@ -28,6 +29,7 @@ interface Props {
   onSaveDisplayName: (name: string) => Promise<void>;
   onReconnectWifi: () => Promise<void>;
   onClearHistory: () => Promise<void>;
+  onQuitApp: () => void;
 }
 
 const COLOR_SWATCHES = [
@@ -56,6 +58,7 @@ export const SettingsModal: React.FC<Props> = ({
   onSaveDisplayName,
   onReconnectWifi,
   onClearHistory,
+  onQuitApp,
 }) => {
   const [tab, setTab] = useState<Tab>("profile");
   const [nameInput, setNameInput] = useState(displayName);
@@ -399,6 +402,49 @@ export const SettingsModal: React.FC<Props> = ({
                 </div>
               </div>
 
+              <div className="pt-3 border-t border-white/10">
+                <div className="text-sm font-medium text-white">Windows 通知</div>
+                <div className="text-xs text-dc-muted mb-2">
+                  ウィンドウが裏にある・トレイに格納中・別チャンネルを表示中のときにデスクトップ通知を出します
+                </div>
+                <div className="flex gap-2">
+                  {(
+                    [
+                      ["all", "すべてのメッセージ"],
+                      ["mentions", "@メンションとDMのみ"],
+                      ["off", "オフ"],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      onClick={() => onUpdateSettings({ ...settings, notifyMode: mode })}
+                      className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                        settings.notifyMode === mode
+                          ? "bg-dc-blurple text-white"
+                          : "bg-dc-rail text-dc-muted hover:text-white"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between pt-3 border-t border-white/10">
+                <div>
+                  <div className="text-sm font-medium text-white">× で閉じてもタスクトレイに常駐</div>
+                  <div className="text-xs text-dc-muted">
+                    閉じてもバックグラウンドで受信・通知を続けます。完全に終了するにはトレイアイコンの右クリック →「終了」
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.closeToTray}
+                  onChange={(e) => onUpdateSettings({ ...settings, closeToTray: e.target.checked })}
+                  className="w-4 h-4 accent-dc-blurple"
+                />
+              </div>
+
               <div className="flex items-center justify-between pt-3 border-t border-white/10">
                 <div>
                   <div className="text-sm font-medium text-white">コンパクト表示</div>
@@ -490,6 +536,23 @@ export const SettingsModal: React.FC<Props> = ({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-dc-blurple hover:bg-dc-blurpleHover text-white text-xs font-medium"
               >
                 <RefreshCw className="w-3.5 h-3.5" /> Wi-Fi Direct を再スキャン＆再接続
+              </button>
+              <p className="text-[11px] text-dc-muted leading-relaxed">
+                近くのホストへは Wi-Fi Direct (P2P) で接続するため、通常のWi-Fiは切れません。
+                P2Pに対応しない環境では互換モードで接続し、切断・アプリ終了時（次回起動時も）元のWi-Fiへ自動で戻します。
+              </p>
+            </div>
+
+            <div className="p-4 rounded-xl bg-dc-sidebar border border-white/10 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-semibold text-white">DirectCord を終了</div>
+                <p className="text-xs text-dc-muted">接続を閉じ、Wi-Fiを元に戻してアプリを完全に終了します。</p>
+              </div>
+              <button
+                onClick={onQuitApp}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-dc-rail hover:bg-dc-red text-dc-text hover:text-white text-xs font-medium transition-colors shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" /> 終了
               </button>
             </div>
 

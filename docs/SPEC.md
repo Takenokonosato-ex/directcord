@@ -11,8 +11,10 @@ WindowsのWi-Fi Directは1枚のNICあたりスター型（1対N）のグルー�
   - Windows WinRT `WiFiDirectAdvertisementPublisher` (`LegacySettings`) によりソフトAPを起動する。
   - SSID規約: `DIRECT-DC-<RoomName>`
   - パスフレーズ: ランダム生成またはユーザー指定（8〜63文字）
+  - 同時に `WiFiDirectConnectionListener` で **P2P接続要求**を受け付け、ベンダー固有IE（OUI `D1:C0:4D`, type `0x01`, 値 `DirectCord`）を広告に付与して DirectCord ホストであることを示す。
 - **ルーム参加者（Client）**:
-  - 周囲の `DIRECT-DC-*` ネットワークをスキャンして接続。
+  - 周囲の `DIRECT-DC-OPEN-*` を検出したら、まず **Wi-Fi Direct P2P**（`WiFiDirectDevice` + ConfirmOnly のカスタムペアリング、GO Intent 0）で上記IEを持つホストへ接続する。P2Pは仮想アダプターを使うため、PCの通常のWi-Fi接続は維持される。ホストIPは `GetConnectionEndpointPairs` から取得する。
+  - P2Pに失敗した場合のみ、従来どおり Legacy AP（SSID）に参加する（ステーションアダプターを使うため通常のWi-Fiは一時的に切れる）。参加前の Wi-Fi プロファイル名を `%LOCALAPPDATA%\DirectCordestore_wifi.txt` に記録し、切断・アプリ終了時に元のWi-Fiへ再接続、DirectCord の一時プロファイルは削除する。異常終了した場合は次回起動時に同ファイルから復帰する。
   - Wi-Fi Directサブネット（例: `192.168.137.0/24`）に参加後、UDPブロードキャスト（ポート `45678`）でサブネット内の全ピアを自動発見する。
 - **アプリ層トランスポート**:
   - **QUIC (`quinn` + `rustls`)** を採用（デフォルトポート `45679`）。

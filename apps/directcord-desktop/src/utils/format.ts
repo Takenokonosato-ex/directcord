@@ -1,3 +1,4 @@
+import { decodeMentions } from "./mentions";
 import type { ActiveView, MessageDto, ScopeDto } from "../types";
 
 const AVATAR_COLORS = [
@@ -118,6 +119,7 @@ export async function fileToBase64(file: File): Promise<string> {
   });
 }
 
-export function messagePreview(msg: MessageDto): string {
-  return msg.content || msg.attachment?.file_name || "添付ファイル";
+export function messagePreview(msg: MessageDto, names?: Record<string, string>): string {
+  if (msg.content) return names ? decodeMentions(msg.content, names) : msg.content;
+  return msg.attachment?.file_name || "添付ファイル";
 }

@@ -3,7 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   ArrowDown,
+  AtSign,
   Copy,
+  FileText,
   Hash,
   HeadphoneOff,
   Headphones,
@@ -38,6 +40,7 @@ import {
   type LogEntryDto,
   type MessageDto,
   type PeerDto,
+  type PendingAttachment,
   type ReactionsMap,
   type RoomDto,
   type ToastItem,
@@ -53,6 +56,7 @@ import {
   dmVoiceChannelId,
   fileToBase64,
   formatLogTime,
+  formatSize,
   initial,
   messagePreview,
   messageViewKey,
@@ -65,6 +69,16 @@ import { MessageItem } from "./components/MessageItem";
 import { Modal } from "./components/Modal";
 import { ToastStack } from "./components/ToastStack";
 import { GroupModal } from "./components/GroupModal";
+import { MentionContext, type MentionInfo } from "./components/MarkdownText";
+import {
+  activeMentionQuery,
+  decodeMentions,
+  encodeMentions,
+  EVERYONE_ID,
+  filterCandidates,
+  mentionsPeer,
+  type MentionCandidate,
+} from "./utils/mentions";
 
 const SETTINGS_KEY = "directcord_settings_v1";
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
@@ -73,6 +87,27 @@ const TYPING_SEND_INTERVAL_MS = 2500;
 const TYPING_IDLE_MS = 3000;
 const TYPING_DISPLAY_MS = 4000;
 const NEAR_BOTTOM_PX = 140;
+const MAX_PENDING = 10;
+const MAX_PREVIEW_BYTES = 8 * 1024 * 1024;
+
+interface LocalFileDto {
+  path: string;
+  name: string;
+  size: number;
+  mime_type: string;
+}
+
+let pendingSeq = 0;
+
+function revokePreview(item: PendingAttachment) {
+  if (item.previewUrl?.startsWith("blob:")) URL.revokeObjectURL(item.previewUrl);
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable;
+}
 
 function loadSettings(): UserSettings {
   try {
@@ -122,6 +157,10 @@ export default function App() {
   const [uploading, setUploading] = useState<{ name: string; index: number; total: number } | null>(
     null
   );
+  const [pending, setPending] = useState<PendingAttachment[]>([]);
+  const [mentionState, setMentionState] = useState<{ start: number; query: string; index: number } | null>(
+    null
+  );
   const [lightboxImage, setLightboxImage] = useState<{ url: string; name: string } | null>(null);
   const [newBelow, setNewBelow] = useState(0);
   const [atBottom, setAtBottom] = useState(true);
@@ -154,6 +193,11 @@ export default function App() {
   const settingsRef = useRef<UserSettings>(settings);
   const reactionsRef = useRef<ReactionsMap>(reactions);
   const peersRef = useRef<PeerDto[]>(peers);
+  const groupsRef = useRef<GroupDto[]>(groups);
+  const peerNamesRef = useRef<Record<string, string>>({});
+  const pendingRef = useRef<PendingAttachment[]>(pending);
+  const lastNotifyAtRef = useRef(0);
+  const encodeCandidatesRef = useRef<MentionCandidate[]>([]);
   const loadedRef = useRef(false);
   const voiceEngineRef = useRef<VoiceEngine | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -210,6 +254,17 @@ export default function App() {
   useEffect(() => {
     peersRef.current = peers;
   }, [peers]);
+
+  useEffect(() => {
+    groupsRef.current = groups;
+  }, [groups]);
+
+  useEffect(() => {
+    pendingRef.current = pending;
+  }, [pending]);
+
+  // Release preview blobs when the app goes away.
+  useEffect(() => () => pendingRef.current.forEach(revokePreview), []);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -321,8 +376,33 @@ export default function App() {
             if (key !== curKey) {
               setUnreadCounts((prev) => ({ ...prev, [key]: (prev[key] || 0) + 1 }));
             }
-            if (settingsRef.current.notificationSound && (key !== curKey || !document.hasFocus())) {
+            const unfocused = !document.hasFocus() || document.hidden;
+            if (settingsRef.current.notificationSound && (key !== curKey || unfocused)) {
               playNotificationChime();
+            }
+            const mentioned = mentionsPeer(msg.content, self);
+            const mode = settingsRef.current.notifyMode;
+            const wants =
+              mode === "all" || (mode === "mentions" && (mentioned || msg.scope.kind === "direct"));
+            if (wants && (unfocused || key !== curKey)) {
+              const now = Date.now();
+              if (now - lastNotifyAtRef.current > 800) {
+                lastNotifyAtRef.current = now;
+                const scope = msg.scope;
+                let where = "全体";
+                if (scope.kind === "direct") where = "DM";
+                else if (scope.kind === "group") {
+                  const gid = scope.group_id;
+                  where = `#${groupsRef.current.find((g) => g.id === gid)?.name ?? "グループ"}`;
+                }
+                const text = msg.content
+                  ? decodeMentions(msg.content, peerNamesRef.current)
+                  : `📎 ${msg.attachment?.file_name ?? "ファイル"}`;
+                invoke("notify", {
+                  title: `${mentioned ? "🔔 " : ""}${msg.sender_name}（${where}）`,
+                  body: text,
+                }).catch(() => {});
+              }
             }
           }
           break;
@@ -449,8 +529,13 @@ export default function App() {
     const map: Record<string, string> = {};
     for (const m of messages) map[m.sender_id] = m.sender_name;
     for (const p of peers) map[p.peer_id] = p.display_name;
+    if (selfPeerId) map[selfPeerId] = displayName;
     return map;
-  }, [messages, peers]);
+  }, [messages, peers, selfPeerId, displayName]);
+
+  useEffect(() => {
+    peerNamesRef.current = peerNames;
+  }, [peerNames]);
 
   const curKey = viewKey(activeView);
 
@@ -464,17 +549,68 @@ export default function App() {
     if (!searchTerm) return viewMessages;
     return viewMessages.filter(
       (m) =>
-        m.content.toLowerCase().includes(searchTerm) ||
+        decodeMentions(m.content, peerNames).toLowerCase().includes(searchTerm) ||
         m.sender_name.toLowerCase().includes(searchTerm) ||
         (m.attachment?.file_name.toLowerCase().includes(searchTerm) ?? false)
     );
-  }, [viewMessages, searchTerm]);
+  }, [viewMessages, searchTerm, peerNames]);
 
   const activePeerOnline =
     activeView.kind !== "direct" || peers.some((p) => p.peer_id === activeView.peer_id);
 
   const activeGroup =
     activeView.kind === "group" ? groups.find((g) => g.id === activeView.group_id) ?? null : null;
+
+  // People that can be @mentioned in the current channel.
+  const mentionCandidates = useMemo<MentionCandidate[]>(() => {
+    const list: MentionCandidate[] = [];
+    const seen = new Set<string>();
+    const add = (id: string) => {
+      if (!id || id === selfPeerId || seen.has(id)) return;
+      seen.add(id);
+      list.push({ id, name: peerNames[id] ?? id.slice(0, 8) });
+    };
+    if (activeView.kind === "direct") {
+      add(activeView.peer_id);
+      return list;
+    }
+    list.push({ id: EVERYONE_ID, name: "everyone" });
+    seen.add(EVERYONE_ID);
+    if (activeView.kind === "group") {
+      activeGroup?.members.forEach(add);
+    } else {
+      peers.forEach((p) => add(p.peer_id));
+      Object.keys(peerNames).forEach(add);
+    }
+    return list;
+  }, [activeView, activeGroup, peers, peerNames, selfPeerId]);
+
+  // Everyone we know by name, for turning "@Name" into mention tokens when sending.
+  const encodeCandidates = useMemo<MentionCandidate[]>(() => {
+    const online = new Set(peers.map((p) => p.peer_id));
+    return Object.entries(peerNames)
+      .filter(([id]) => id !== selfPeerId)
+      .sort(([a], [b]) => Number(online.has(b)) - Number(online.has(a)))
+      .map(([id, name]) => ({ id, name }));
+  }, [peerNames, peers, selfPeerId]);
+
+  useEffect(() => {
+    encodeCandidatesRef.current = encodeCandidates;
+  }, [encodeCandidates]);
+
+  const mentionOptions = useMemo(
+    () => (mentionState ? filterCandidates(mentionCandidates, mentionState.query) : []),
+    [mentionState, mentionCandidates]
+  );
+
+  const mentionInfo = useMemo<MentionInfo>(
+    () => ({
+      names: peerNames,
+      selfId: selfPeerId,
+      onMentionClick: (id: string) => setActiveView({ kind: "direct", peer_id: id }),
+    }),
+    [peerNames, selfPeerId]
+  );
 
   const activeHeader = useMemo(() => {
     if (activeView.kind === "broadcast") {
@@ -544,7 +680,12 @@ export default function App() {
   const totalUnread = Object.values(unreadCounts).reduce((a, b) => a + b, 0);
   useEffect(() => {
     document.title = totalUnread > 0 ? `(${totalUnread}) DirectCord` : "DirectCord";
+    invoke("set_unread_count", { count: totalUnread }).catch(() => {});
   }, [totalUnread]);
+
+  useEffect(() => {
+    invoke("set_close_to_tray", { enabled: settings.closeToTray }).catch(() => {});
+  }, [settings.closeToTray]);
 
   const textSizeClass =
     settings.fontSize === "sm" ? "text-[13px]" : settings.fontSize === "lg" ? "text-[17px]" : "text-[15px]";
@@ -637,8 +778,12 @@ export default function App() {
     }
   }, []);
 
-  const handleDraftChange = (value: string) => {
+  const handleDraftChange = (value: string, caret?: number) => {
     setDraft(value);
+    const q = activeMentionQuery(value, caret ?? value.length);
+    setMentionState((prev) =>
+      q ? { start: q.start, query: q.query, index: prev && prev.start === q.start ? prev.index : 0 } : null
+    );
     if (!value.trim()) {
       stopTyping();
       return;
@@ -657,8 +802,181 @@ export default function App() {
   useEffect(() => stopTyping, [curKey, stopTyping]);
 
   // ---------- Actions ----------
+  const applyMention = (candidate: MentionCandidate) => {
+    if (!mentionState) return;
+    const el = composerRef.current;
+    const caret = el?.selectionStart ?? draft.length;
+    const before = draft.slice(0, mentionState.start);
+    const insert = `@${candidate.id === EVERYONE_ID ? "everyone" : candidate.name} `;
+    const next = before + insert + draft.slice(caret);
+    setDraft(next);
+    setMentionState(null);
+    window.requestAnimationFrame(() => {
+      if (!el) return;
+      el.focus();
+      const pos = before.length + insert.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const addPendingFiles = useCallback(
+    (files: File[]) => {
+      const room = MAX_PENDING - pendingRef.current.length;
+      const next: PendingAttachment[] = [];
+      for (const f of files) {
+        if (f.size > MAX_FILE_BYTES) {
+          pushToast(`${f.name || "ファイル"} は50MBを超えているため送信できません`, "error");
+          continue;
+        }
+        if (next.length >= room) {
+          pushToast(`一度に添付できるのは ${MAX_PENDING} 件までです`, "error");
+          break;
+        }
+        const isImage = f.type.startsWith("image/");
+        // Image data pasted from the clipboard arrives as a generic "image.png".
+        const ext = f.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+        const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+        const name = !f.name || (isImage && /^image\.\w+$/.test(f.name)) ? `pasted-${stamp}.${ext}` : f.name;
+        next.push({
+          key: `p${++pendingSeq}`,
+          name,
+          size: f.size,
+          mime: f.type || "application/octet-stream",
+          file: f,
+          previewUrl: isImage ? URL.createObjectURL(f) : undefined,
+        });
+      }
+      if (next.length) {
+        setPending((prev) => [...prev, ...next]);
+        composerRef.current?.focus();
+      }
+    },
+    [pushToast]
+  );
+
+  const addPendingPaths = useCallback(
+    (files: LocalFileDto[]) => {
+      const room = MAX_PENDING - pendingRef.current.length;
+      const next: PendingAttachment[] = [];
+      for (const f of files) {
+        if (f.size > MAX_FILE_BYTES) {
+          pushToast(`${f.name} は50MBを超えているため送信できません`, "error");
+          continue;
+        }
+        if (next.length >= room) {
+          pushToast(`一度に添付できるのは ${MAX_PENDING} 件までです`, "error");
+          break;
+        }
+        next.push({ key: `p${++pendingSeq}`, name: f.name, size: f.size, mime: f.mime_type, path: f.path });
+      }
+      if (!next.length) return;
+      setPending((prev) => [...prev, ...next]);
+      composerRef.current?.focus();
+      // Load thumbnails for pasted image files.
+      for (const item of next) {
+        if (!item.mime.startsWith("image/") || item.size > MAX_PREVIEW_BYTES || !item.path) continue;
+        invoke<string>("read_local_file_base64", { path: item.path })
+          .then((b64) =>
+            setPending((prev) =>
+              prev.map((p) => (p.key === item.key ? { ...p, previewUrl: `data:${item.mime};base64,${b64}` } : p))
+            )
+          )
+          .catch(() => {});
+      }
+    },
+    [pushToast]
+  );
+
+  const removePending = (key: string) => {
+    setPending((prev) => {
+      const item = prev.find((p) => p.key === key);
+      if (item) revokePreview(item);
+      return prev.filter((p) => p.key !== key);
+    });
+  };
+
+  /** Handle a paste; returns true when it was a file/image paste. */
+  const handlePasteData = useCallback(
+    (data: DataTransfer | null, preventDefault: () => void): boolean => {
+      if (!data) return false;
+      const files = Array.from(data.files || []);
+      if (files.length > 0) {
+        preventDefault();
+        addPendingFiles(files);
+        return true;
+      }
+      if (!data.getData("text/plain")) {
+        // Files copied in Explorer (Ctrl+C) are not exposed to the webview: ask the app.
+        preventDefault();
+        invoke<LocalFileDto[]>("read_clipboard_files")
+          .then((list) => {
+            if (list.length) addPendingPaths(list);
+          })
+          .catch((err) => pushToast(`クリップボードの読み取りに失敗: ${String(err)}`, "error"));
+        return true;
+      }
+      return false;
+    },
+    [addPendingFiles, addPendingPaths, pushToast]
+  );
+
+  const sendPending = async (rawCaption: string) => {
+    if (uploading) return;
+    if (rawCaption.length > MAX_MESSAGE_CHARS) {
+      pushToast(`メッセージが長すぎます（最大 ${MAX_MESSAGE_CHARS} 文字）`, "error");
+      return;
+    }
+    const items = pending;
+    const scope = viewToScope(activeView);
+    let caption = encodeMentions(rawCaption, encodeCandidates);
+    let reply = replyTo;
+    setPending([]);
+    setDraft("");
+    setReplyTo(null);
+    setMentionState(null);
+    stopTyping();
+
+    const failed: PendingAttachment[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      setUploading({ name: item.name, index: i + 1, total: items.length });
+      try {
+        const common = { scope, caption, replyTo: reply ? reply.id : null };
+        const sent = item.path
+          ? await invoke<MessageDto>("send_file_path", { ...common, path: item.path })
+          : await invoke<MessageDto>("send_file_base64", {
+              ...common,
+              fileName: item.name,
+              mimeType: item.mime,
+              dataBase64: await fileToBase64(item.file as File),
+            });
+        // Caption and reply only apply to the first file.
+        caption = "";
+        reply = null;
+        revokePreview(item);
+        markNew(sent.id);
+        setMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, sent]));
+      } catch (err) {
+        failed.push(item);
+        pushToast(`${item.name} の送信に失敗しました: ${String(err)}`, "error");
+      }
+    }
+    setUploading(null);
+    if (failed.length) {
+      // Keep failed files (and the unsent caption) so nothing is lost.
+      setPending((prev) => [...failed, ...prev]);
+      if (caption) setDraft((cur) => (cur ? cur : rawCaption));
+      const unsentReply = reply;
+      if (unsentReply) setReplyTo((cur) => cur ?? unsentReply);
+    }
+  };
+
   const handleSend = async () => {
     const text = draft.trim();
+    if (pending.length > 0) {
+      await sendPending(text);
+      return;
+    }
     if (!text) return;
     if (text.length > MAX_MESSAGE_CHARS) {
       pushToast(`メッセージが長すぎます（最大 ${MAX_MESSAGE_CHARS} 文字）`, "error");
@@ -667,12 +985,13 @@ export default function App() {
     const currentReply = replyTo;
     setDraft("");
     setReplyTo(null);
+    setMentionState(null);
     stopTyping();
 
     try {
       const sent = await invoke<MessageDto>("send_chat_message", {
         scope: viewToScope(activeView),
-        content: text,
+        content: encodeMentions(text, encodeCandidates),
         replyTo: currentReply ? currentReply.id : null,
       });
       markNew(sent.id);
@@ -683,44 +1002,6 @@ export default function App() {
       setReplyTo((cur) => cur ?? currentReply);
       pushToast(`送信エラー: ${String(err)}`, "error");
     }
-  };
-
-  const handleUploadFiles = async (files: FileList | File[]) => {
-    const list = Array.from(files);
-    if (list.length === 0 || uploading) return;
-    const scope = viewToScope(activeView);
-    let caption = draft.trim();
-    let reply = replyTo;
-
-    for (let i = 0; i < list.length; i++) {
-      const file = list[i];
-      if (file.size > MAX_FILE_BYTES) {
-        pushToast(`${file.name} は50MBを超えているため送信できません`, "error");
-        continue;
-      }
-      setUploading({ name: file.name, index: i + 1, total: list.length });
-      try {
-        const dataBase64 = await fileToBase64(file);
-        const sent = await invoke<MessageDto>("send_file_base64", {
-          scope,
-          fileName: file.name || "clipboard.png",
-          mimeType: file.type || "application/octet-stream",
-          caption,
-          dataBase64,
-          replyTo: reply ? reply.id : null,
-        });
-        // Caption and reply only apply to the first file.
-        caption = "";
-        reply = null;
-        setDraft("");
-        setReplyTo(null);
-        markNew(sent.id);
-        setMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, sent]));
-      } catch (err) {
-        pushToast(`${file.name} の送信に失敗しました: ${String(err)}`, "error");
-      }
-    }
-    setUploading(null);
   };
 
   const handleToggleReaction = useCallback(
@@ -752,7 +1033,7 @@ export default function App() {
 
   const handleSaveEdit = useCallback(
     async (msg: MessageDto, content: string) => {
-      const trimmed = content.trim();
+      const trimmed = encodeMentions(content.trim(), encodeCandidatesRef.current);
       setEditingId(null);
       composerRef.current?.focus();
       if (!trimmed || trimmed === msg.content) return;
@@ -928,6 +1209,19 @@ export default function App() {
     }
   };
 
+  const handleDisconnectWifi = async () => {
+    try {
+      await invoke("disconnect_wifi_direct");
+      pushToast("Wi-Fi Direct を切断しました", "info");
+    } catch (err) {
+      pushToast(`切断エラー: ${String(err)}`, "error");
+    }
+  };
+
+  const handleQuitApp = () => {
+    invoke("quit_app").catch(() => {});
+  };
+
   const handleScanRooms = async () => {
     setScanningRooms(true);
     try {
@@ -982,6 +1276,25 @@ export default function App() {
 
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
+    if (mentionState && mentionOptions.length > 0) {
+      const n = mentionOptions.length;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const step = e.key === "ArrowDown" ? 1 : n - 1;
+        setMentionState((st) => (st ? { ...st, index: (Math.min(st.index, n - 1) + step) % n } : st));
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        applyMention(mentionOptions[Math.min(mentionState.index, n - 1)]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMentionState(null);
+        return;
+      }
+    }
     if (e.key === "Enter") {
       const wantsSend = settings.enterToSend ? !e.shiftKey : e.ctrlKey || e.metaKey;
       if (wantsSend) {
@@ -994,6 +1307,10 @@ export default function App() {
       if (replyTo) {
         e.preventDefault();
         setReplyTo(null);
+      } else if (pending.length) {
+        e.preventDefault();
+        pending.forEach(revokePreview);
+        setPending([]);
       }
       return;
     }
@@ -1007,16 +1324,26 @@ export default function App() {
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(e.clipboardData.files || []);
-    if (files.length > 0) {
-      e.preventDefault();
-      handleUploadFiles(files);
-    }
+    handlePasteData(e.clipboardData, () => e.preventDefault());
   };
 
   const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
 
   const canCompose = activePeerOnline && (activeView.kind !== "group" || activeGroup !== null);
+
+  // Ctrl+V anywhere in the window (not just the composer) attaches images/files.
+  const windowPasteRef = useRef<(e: ClipboardEvent) => void>(() => {});
+  windowPasteRef.current = (e: ClipboardEvent) => {
+    if (isEditableTarget(e.target) || !canCompose || showSettingsModal || groupModal.open || showManualModal) {
+      return;
+    }
+    handlePasteData(e.clipboardData, () => e.preventDefault());
+  };
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => windowPasteRef.current(e);
+    document.addEventListener("paste", onPaste);
+    return () => document.removeEventListener("paste", onPaste);
+  }, []);
   const wifiOk = wifiStatus.state === "hosting" || wifiStatus.state === "joined";
 
   return (
@@ -1046,7 +1373,7 @@ export default function App() {
           pushToast("このチャンネルには今は送信できません", "error");
           return;
         }
-        if (e.dataTransfer.files?.length) handleUploadFiles(e.dataTransfer.files);
+        if (e.dataTransfer.files?.length) addPendingFiles(Array.from(e.dataTransfer.files));
       }}
     >
       {/* Drag & Drop overlay */}
@@ -1069,7 +1396,7 @@ export default function App() {
         className="hidden"
         onChange={(e) => {
           if (e.target.files?.length) {
-            handleUploadFiles(e.target.files);
+            addPendingFiles(Array.from(e.target.files));
             e.target.value = "";
           }
         }}
@@ -1425,10 +1752,11 @@ export default function App() {
                 <p className="text-sm max-w-md">
                   {searchQuery
                     ? "検索キーワードを変更してみてください。"
-                    : "テキスト・Markdown・画像・動画・ファイルのドラッグ＆ドロップ、クリップボード画像の貼り付けに対応しています。"}
+                    : "テキスト・Markdown・@メンション・画像/動画/ファイルの添付（ドラッグ＆ドロップ、Ctrl+V での貼り付け）に対応しています。"}
                 </p>
               </div>
             ) : (
+              <MentionContext.Provider value={mentionInfo}>
               <div className="space-y-0.5 pb-1">
                 {visibleMessages.map((msg, idx) => {
                   const prev = idx > 0 ? visibleMessages[idx - 1] : null;
@@ -1472,6 +1800,7 @@ export default function App() {
                   );
                 })}
               </div>
+              </MentionContext.Provider>
             )}
           </div>
 
@@ -1504,6 +1833,13 @@ export default function App() {
                   className="px-2 py-0.5 rounded bg-dc-hover hover:bg-dc-active text-dc-text text-[11px] inline-flex items-center gap-1"
                 >
                   <Copy className="w-3 h-3" /> ログをコピー
+                </button>
+                <button
+                  onClick={handleDisconnectWifi}
+                  className="px-2 py-0.5 rounded bg-dc-hover hover:bg-dc-red text-dc-text hover:text-white text-[11px] inline-flex items-center gap-1 transition-colors"
+                  title="ホスト停止・接続解除し、元のWi-Fiへ戻します"
+                >
+                  <WifiOff className="w-3 h-3" /> 切断
                 </button>
                 <button
                   onClick={handleScanRooms}
@@ -1578,9 +1914,62 @@ export default function App() {
           ) : null}
         </div>
 
+        {/* Pending attachments (pasted / dropped / picked), sent together with the message */}
+        {pending.length > 0 && canCompose && (
+          <div
+            className={`mx-4 px-3 pt-3 pb-2 bg-dc-input border-b border-black/20 flex gap-3 overflow-x-auto animate-slide-up ${
+              replyTo ? "" : "rounded-t-lg"
+            }`}
+          >
+            {pending.map((p) => (
+              <div
+                key={p.key}
+                className="relative w-32 shrink-0 rounded-lg bg-dc-sidebar border border-white/10 p-1.5 mt-1 animate-pop"
+                title={p.path ?? p.name}
+              >
+                {p.previewUrl ? (
+                  <img
+                    src={p.previewUrl}
+                    alt={p.name}
+                    className="w-full h-20 object-cover rounded cursor-zoom-in"
+                    onClick={() => setLightboxImage({ url: p.previewUrl as string, name: p.name })}
+                  />
+                ) : (
+                  <div className="w-full h-20 rounded bg-dc-rail flex flex-col items-center justify-center text-dc-muted">
+                    <FileText className="w-7 h-7" />
+                    <span className="text-[10px] mt-1 uppercase font-mono">
+                      {p.name.includes(".") ? p.name.split(".").pop() : "file"}
+                    </span>
+                  </div>
+                )}
+                <div className="text-[11px] text-dc-text truncate mt-1">{p.name}</div>
+                <div className="text-[10px] text-dc-muted">{formatSize(p.size)}</div>
+                <button
+                  onClick={() => removePending(p.key)}
+                  disabled={!!uploading}
+                  className="absolute -top-2 -right-2 w-6 h-6 rounded-full bg-dc-red text-white flex items-center justify-center shadow-lg hover:scale-110 transition-transform disabled:opacity-40"
+                  aria-label={`${p.name} を取り消す`}
+                  title="添付を取り消す"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+            <div className="self-center text-[11px] text-dc-muted shrink-0 pl-1 leading-relaxed">
+              Enterで送信
+              <br />
+              Escで全て取消
+            </div>
+          </div>
+        )}
+
         {/* Reply banner */}
         {replyTo && (
-          <div className="mx-4 px-3 py-1.5 rounded-t-lg bg-dc-sidebar border-x border-t border-white/10 flex items-center justify-between text-xs text-dc-muted animate-slide-up">
+          <div
+            className={`mx-4 px-3 py-1.5 ${
+              pending.length > 0 ? "" : "rounded-t-lg"
+            } bg-dc-sidebar border-x border-t border-white/10 flex items-center justify-between text-xs text-dc-muted animate-slide-up`}
+          >
             <span className="truncate">
               <strong className="text-white">{replyTo.sender_name}</strong> への返信: {messagePreview(replyTo)}
             </span>
@@ -1601,10 +1990,58 @@ export default function App() {
             </div>
           ) : (
             <div
-              className={`bg-dc-input flex items-end px-3 py-2 gap-2 transition-shadow focus-within:ring-1 focus-within:ring-dc-blurple/40 ${
-                replyTo ? "rounded-b-lg" : "rounded-lg"
+              className={`relative bg-dc-input flex items-end px-3 py-2 gap-2 transition-shadow focus-within:ring-1 focus-within:ring-dc-blurple/40 ${
+                replyTo || pending.length > 0 ? "rounded-b-lg" : "rounded-lg"
               }`}
             >
+              {mentionState && mentionOptions.length > 0 && (
+                <div
+                  className="absolute left-0 right-0 bottom-full mb-2 z-20 bg-dc-sidebar border border-white/10 rounded-lg shadow-2xl py-1.5 animate-slide-up"
+                  role="listbox"
+                  aria-label="メンション候補"
+                >
+                  <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-dc-muted">
+                    メンション — ↑↓で選択 / Enter・Tabで決定
+                  </div>
+                  {mentionOptions.map((c, i) => {
+                    const active = i === Math.min(mentionState.index, mentionOptions.length - 1);
+                    const online = peers.some((p) => p.peer_id === c.id);
+                    return (
+                      <button
+                        key={c.id}
+                        role="option"
+                        aria-selected={active}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applyMention(c);
+                        }}
+                        onMouseEnter={() => setMentionState((st) => (st ? { ...st, index: i } : st))}
+                        className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-sm text-left transition-colors ${
+                          active ? "bg-dc-blurple/30 text-white" : "text-dc-text hover:bg-dc-hover"
+                        }`}
+                      >
+                        {c.id === EVERYONE_ID ? (
+                          <span className="w-6 h-6 rounded-full bg-dc-yellow/25 text-dc-yellow flex items-center justify-center shrink-0">
+                            <AtSign className="w-3.5 h-3.5" />
+                          </span>
+                        ) : (
+                          <Avatar
+                            id={c.id}
+                            name={c.name}
+                            size="w-6 h-6 text-[10px]"
+                            online={online}
+                            ringClass="border-dc-sidebar"
+                          />
+                        )}
+                        <span className="truncate font-medium">{c.name}</span>
+                        <span className="ml-auto text-[11px] text-dc-muted shrink-0">
+                          {c.id === EVERYONE_ID ? "このチャンネルの全員に通知" : `#${c.id.slice(0, 8)}`}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               <button
                 onClick={() => fileInputRef.current?.click()}
                 disabled={!!uploading}
@@ -1617,7 +2054,8 @@ export default function App() {
                 ref={composerRef}
                 rows={1}
                 value={draft}
-                onChange={(e) => handleDraftChange(e.target.value)}
+                onChange={(e) => handleDraftChange(e.target.value, e.target.selectionStart ?? undefined)}
+                onBlur={() => window.setTimeout(() => setMentionState(null), 120)}
                 onKeyDown={handleComposerKeyDown}
                 onPaste={handlePaste}
                 placeholder={`${activeHeader.title} にメッセージを送信${
@@ -1636,7 +2074,7 @@ export default function App() {
               )}
               <button
                 onClick={handleSend}
-                disabled={!draft.trim() || draft.length > MAX_MESSAGE_CHARS}
+                disabled={(!draft.trim() && pending.length === 0) || draft.length > MAX_MESSAGE_CHARS || !!uploading}
                 className="p-2 rounded-md bg-dc-blurple hover:bg-dc-blurpleHover disabled:opacity-40 disabled:scale-95 text-white transition-all shrink-0 active:scale-90"
                 title="送信"
               >
@@ -1738,6 +2176,7 @@ export default function App() {
         onSaveDisplayName={handleSaveDisplayName}
         onReconnectWifi={handleAutoReconnect}
         onClearHistory={handleClearHistory}
+        onQuitApp={handleQuitApp}
       />
 
       <GroupModal

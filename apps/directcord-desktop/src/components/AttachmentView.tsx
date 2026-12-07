@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Download, FileText, Film, Music, Image as ImageIcon, Play } from "lucide-react";
+import { Check, Copy, Download, FileText, Film, Music, Image as ImageIcon, Play } from "lucide-react";
 import type { AttachmentDto } from "../types";
 import { formatSize } from "../utils/format";
 
@@ -46,6 +46,7 @@ export const AttachmentView = React.memo(function AttachmentView({
     const [error, setError] = useState<string | null>(null);
     const [saving, setSaving] = useState(false);
     const [videoRequested, setVideoRequested] = useState(false);
+    const [copiedImage, setCopiedImage] = useState(false);
     const [containerRef, nearViewport] = useNearViewport<HTMLDivElement>();
 
     const isImage = attachment.mime_type.startsWith("image/");
@@ -90,6 +91,39 @@ export const AttachmentView = React.memo(function AttachmentView({
       }
     };
 
+    // Put the image on the clipboard (as PNG) so it can be pasted into other apps.
+    const handleCopyImage = async () => {
+      if (!dataUrl) return;
+      try {
+        const img = new Image();
+        img.src = dataUrl;
+        await img.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        canvas.getContext("2d")?.drawImage(img, 0, 0);
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+        if (!blob) throw new Error("PNGへの変換に失敗しました");
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        setCopiedImage(true);
+        window.setTimeout(() => setCopiedImage(false), 1500);
+      } catch (err) {
+        onError?.(`画像のコピーに失敗しました: ${String(err)}`);
+      }
+    };
+
+    const copyImageButton =
+      isImage && dataUrl ? (
+        <button
+          onClick={handleCopyImage}
+          className="text-dc-muted hover:text-white inline-flex items-center gap-1 ml-2 shrink-0"
+          title="画像をクリップボードにコピー（他のアプリやチャットに Ctrl+V で貼り付け）"
+        >
+          {copiedImage ? <Check className="w-3 h-3 text-dc-green" /> : <Copy className="w-3 h-3" />}
+          {copiedImage ? "コピー済み" : "コピー"}
+        </button>
+      ) : null;
+
     const saveButton = (
       <button
         onClick={handleSave}
@@ -106,7 +140,10 @@ export const AttachmentView = React.memo(function AttachmentView({
         <span className="truncate max-w-[260px]">
           {attachment.file_name} ({formatSize(attachment.size_bytes)})
         </span>
-        {saveButton}
+        <span className="inline-flex items-center">
+          {copyImageButton}
+          {saveButton}
+        </span>
       </div>
     );
 
