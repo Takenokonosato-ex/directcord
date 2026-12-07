@@ -6,6 +6,10 @@ version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
