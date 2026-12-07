@@ -1,0 +1,19 @@
+[package]
+name = "directcord-cli-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "directcord-test"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+directcord-net = { path = "../directcord-net" }
+directcord-protocol = { path = "../directcord-protocol" }
+directcord-wifidirect = { path = "../directcord-wifidirect" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
