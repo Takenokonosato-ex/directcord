@@ -19,6 +19,7 @@ windows = { version = "0.58", features = [
     "Networking",
     "Foundation",
     "Foundation_Collections",
+    "implement",
     "Win32_Foundation",
     "Win32_NetworkManagement_WiFi",
 ] }
